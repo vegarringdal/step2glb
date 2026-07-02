@@ -107,11 +107,18 @@ pub fn build(
             w.next_id += 1;
             w.out.add_hierarchy(id, "geometry", 0);
             w.emit_set(id, "geometry", &tm);
-            return (w.out, 1);
+            let mut out = w.out;
+            out.recenter();
+            return (out, 1);
         }
     }
     let unique = w.cache.values().filter(|m| m.is_some()).count();
-    (w.out, unique)
+    let mut out = w.out;
+    // world-baked buffers: pull the scene's bbox centre out of the f32
+    // positions and onto the bucket nodes (f32 precision + viewer stability
+    // for models sited far from the origin)
+    out.recenter();
+    (out, unique)
 }
 
 /// Per-part pipeline: meshopt weld/cache pass, then the optional rvm-style

@@ -11,7 +11,7 @@ use std::time::Instant;
 use clap::{Parser, ValueEnum};
 
 use step::StepFile;
-use step2glb::geom::M4;
+use step2glb::geom::{M4, V3};
 use step2glb::mesh::MeshSet;
 use step2glb::model::TessParams;
 use tessellate::TessStats;
@@ -424,8 +424,10 @@ fn main() {
         }
         let label = format!("{}#{}", sf.entity_type(eid).unwrap_or("ENTITY"), eid);
         let mut tmp = geom_temp(mem_threshold, &args.input);
+        let center = tm.recenter();
         let mi = builder.add_mesh(tm, label.clone(), &mut *tmp);
-        let node = builder.add_node(label.clone(), None, Some(mi));
+        let m = Some(M4::translate(center)).filter(|m| !m.is_identity(0.0));
+        let node = builder.add_node(label.clone(), m, Some(mi));
         let mut root_m = M4::scale_uniform(output_scale);
         if args.up_axis == UpAxis::Z {
             root_m = M4::Z_UP_TO_Y_UP.mul(root_m);
@@ -514,7 +516,8 @@ fn main() {
 
     // each product's geometry as one or more (node-label, mesh-index) units:
     // one merged unit normally, or one per solid/shell/face under --split
-    let mut units_of_pd: HashMap<u32, Vec<(String, usize)>> = HashMap::new();
+    // (label, mesh index, bbox centre removed by recenter — restored on the node)
+    let mut units_of_pd: HashMap<u32, Vec<(String, usize, V3)>> = HashMap::new();
     let mut mesh_of_hash: HashMap<[u8; 16], usize> = HashMap::new();
     let split = args.split.map(|s| s.level());
 
@@ -523,7 +526,7 @@ fn main() {
                            builder: &mut glb::GlbBuilder,
                            tmp: &mut dyn TempHandle,
                            stats: &mut TessStats|
-     -> Vec<(String, usize)> {
+     -> Vec<(String, usize, V3)> {
         if let Some(cached) = units_of_pd.get(&pd) {
             return cached.clone();
         }
@@ -536,22 +539,27 @@ fn main() {
                    builder: &mut glb::GlbBuilder,
                    tmp: &mut dyn TempHandle,
                    mesh_of_hash: &mut HashMap<[u8; 16], usize>|
-         -> Option<usize> {
+         -> Option<(usize, V3)> {
             prepare_mesh(&mut tm, &args);
             if tm.is_empty() {
                 return None;
             }
+            // recenter before hashing: keeps f32 precision near the origin
+            // (the centre rides on the node) and lets translated duplicates
+            // dedup into one instanced mesh
+            let center = tm.recenter();
             let h = tm.content_hash();
-            Some(match mesh_of_hash.get(&h) {
+            let i = match mesh_of_hash.get(&h) {
                 Some(&i) => i,
                 None => {
                     let i = builder.add_mesh(tm, name, tmp);
                     mesh_of_hash.insert(h, i);
                     i
                 }
-            })
+            };
+            Some((i, center))
         };
-        let mut units: Vec<(String, usize)> = Vec::new();
+        let mut units: Vec<(String, usize, V3)> = Vec::new();
         let mut merged = MeshSet::default();
         if let Some(node) = node {
             for &sr in &node.shape_reps {
@@ -601,10 +609,10 @@ fn main() {
                                 tessellate::tessellate_item(&rep_cx, gid, None, &mut sub, stats);
                                 let label =
                                     format!("{}#{}", sf.entity_type(gid).unwrap_or("ENTITY"), gid);
-                                if let Some(mi) =
+                                if let Some((mi, c)) =
                                     add(scale(sub), label.clone(), builder, tmp, &mut mesh_of_hash)
                                 {
-                                    units.push((label, mi));
+                                    units.push((label, mi, c));
                                 }
                             }
                         }
@@ -616,8 +624,8 @@ fn main() {
             let name = node
                 .map(|n| n.name.clone())
                 .unwrap_or_else(|| format!("PD#{}", pd));
-            if let Some(mi) = add(merged, name.clone(), builder, tmp, &mut mesh_of_hash) {
-                units.push((name, mi));
+            if let Some((mi, c)) = add(merged, name.clone(), builder, tmp, &mut mesh_of_hash) {
+                units.push((name, mi, c));
             }
         }
         units_of_pd.insert(pd, units.clone());
@@ -637,7 +645,7 @@ fn main() {
             &mut glb::GlbBuilder,
             &mut dyn TempHandle,
             &mut TessStats,
-        ) -> Vec<(String, usize)>,
+        ) -> Vec<(String, usize, V3)>,
         tmp: &mut dyn TempHandle,
         stats: &mut TessStats,
         split_on: bool,
@@ -650,17 +658,30 @@ fn main() {
         *budget -= 1;
         let units = build_units(pd, builder, tmp, stats);
         // without --split the product node carries its one merged mesh; with
-        // --split it carries none and each unit hangs off it as a child node
-        let node_mesh = if split_on {
-            None
+        // --split it carries none and each unit hangs off it as a child node.
+        // Recentring moved each mesh's bbox centre onto the node: compose it
+        // to the right of the placement (local -> recentred local -> world).
+        let (node_mesh, node_m) = if split_on {
+            (None, transform)
         } else {
-            units.first().map(|(_, mi)| *mi)
+            match units.first() {
+                Some((_, mi, c)) => {
+                    let t = M4::translate(*c);
+                    let m = match transform {
+                        Some(m) => Some(m.mul(t)),
+                        None => Some(t).filter(|m| !m.is_identity(0.0)),
+                    };
+                    (Some(*mi), m)
+                }
+                None => (None, transform),
+            }
         };
-        let node = builder.add_node(name.to_string(), transform, node_mesh);
+        let node = builder.add_node(name.to_string(), node_m, node_mesh);
         let mut children: Vec<usize> = Vec::new();
         if split_on {
-            for (label, mi) in &units {
-                children.push(builder.add_node(label.clone(), None, Some(*mi)));
+            for (label, mi, c) in &units {
+                let m = Some(M4::translate(*c)).filter(|m| !m.is_identity(0.0));
+                children.push(builder.add_node(label.clone(), m, Some(*mi)));
             }
         }
         if let Some(kids) = asm.children.get(&pd) {
@@ -739,8 +760,10 @@ fn main() {
         }
         prepare_mesh(&mut tm, &args);
         if !tm.is_empty() {
+            let center = tm.recenter();
             let mi = builder.add_mesh(tm, "geometry".into(), &mut *geom_tmp);
-            let n = builder.add_node("root".into(), None, Some(mi));
+            let m = Some(M4::translate(center)).filter(|m| !m.is_identity(0.0));
+            let n = builder.add_node("root".into(), m, Some(mi));
             top_nodes.push(n);
         }
     }

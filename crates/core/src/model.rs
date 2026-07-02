@@ -279,6 +279,20 @@ pub fn surface(sf: &StepFile, id: u32) -> Option<Surface> {
             // surface's own parameterization, which we never use.
             surface(sf, p.get(1)?.as_ref_id()?)
         }
+        "OFFSET_SURFACE" => {
+            // ('', basis_surface, distance, self_intersect): every point of the
+            // basis moved `distance` along the basis normal. Shares the basis
+            // parameter space, so trimming loops invert through the offset.
+            let basis = surface(sf, p.get(1)?.as_ref_id()?)?;
+            let d = p.get(2)?.as_f64()?;
+            if d == 0.0 {
+                return Some(basis);
+            }
+            Some(Surface::Offset {
+                basis: Box::new(basis),
+                d,
+            })
+        }
         _ => None,
     }
 }
@@ -374,6 +388,12 @@ pub fn curve3(sf: &StepFile, id: u32) -> Option<Curve3> {
             merged.extend(core);
             bspline_curve3(sf, &merged, weights)
         }
+        // HYPERBOLA / PARABOLA are deliberately absent: as swept-surface
+        // profiles they would need a finite parameter domain for the Newton
+        // UV inversion, and an unbounded conic has no principled finite window
+        // without the trimming face (any cap is a magic number). They *are*
+        // supported as edge geometry via the adaptive discretizer in
+        // `curve_polyline`, and profile use is tallied in the report.
         _ => None,
     }
 }
@@ -908,6 +928,124 @@ fn sample_param_curve(eval: &dyn Fn(f64) -> V3, t0: f64, t1: f64, tp: &TessParam
     out
 }
 
+/// Map ISO 10303-42 surface parameters onto our [`Surface`] parameterization:
+/// angle-valued directions are given in the file's plane-angle unit (`ang` =
+/// radians per file unit), and the cone's ISO `v` runs along the slant while
+/// ours runs along the axis. `None` for surfaces whose ISO parameter range is
+/// exporter-dependent (extrusion / revolution) — callers tally those.
+pub fn iso_uv(surf: &Surface, ang: f64, u: f64, v: f64) -> Option<(f64, f64)> {
+    match surf {
+        Surface::Plane(_) | Surface::BSpline(_) => Some((u, v)),
+        Surface::Cylinder(..) => Some((u * ang, v)),
+        Surface::Cone(_, _, alpha) => Some((u * ang, v * alpha.cos())),
+        Surface::Sphere(..) | Surface::Torus(..) => Some((u * ang, v * ang)),
+        Surface::Offset { basis, .. } => iso_uv(basis, ang, u, v),
+        _ => None,
+    }
+}
+
+/// PCURVE('', basis_surface, DEFINITIONAL_REPRESENTATION): a curve given in
+/// the basis surface's parameter space. Used when an edge's 3D geometry is
+/// omitted (`$`) or unsupported — the 2D curve is discretized over its own
+/// bounded domain, mapped through the surface, then oriented/snapped to the
+/// edge's trimming vertices `a`/`b`.
+///
+/// Parameter conventions per ISO 10303-42: angle-parameterized directions are
+/// in the file's plane-angle unit; the cone's ISO `v` runs along the slant,
+/// while our [`Surface::Cone`] `v` runs along the axis (factor `cos α`).
+/// Extrusion / revolution / trimmed basis surfaces have exporter-dependent
+/// parameter ranges — left unhandled (tallied) rather than guessed.
+fn pcurve_polyline(
+    sf: &StepFile,
+    id: u32,
+    a: V3,
+    b: V3,
+    tp: &TessParams,
+    unsup: &mut HashMap<String, usize>,
+) -> Option<Vec<V3>> {
+    let p = sf.params(id)?;
+    let surf = surface(sf, p.get(1)?.as_ref_id()?)?;
+    let ang = file_plane_angle_scale(sf);
+    if iso_uv(&surf, ang, 0.0, 0.0).is_none() {
+        *unsup.entry("PCURVE".to_string()).or_insert(0) += 1;
+        return None;
+    }
+    let to3d = |u: f64, v: f64| -> V3 {
+        let (u, v) = iso_uv(&surf, ang, u, v).unwrap();
+        surf.point(u, v)
+    };
+
+    // DEFINITIONAL_REPRESENTATION('', (items), context): the 2D curve. Only
+    // *bounded* 2D curves carry their own domain (an unbounded LINE pcurve
+    // would need a parameter inverse to trim) — curve_endpoints supplies it.
+    let dr = sf.params(p.get(2)?.as_ref_id()?)?;
+    let c2 = dr
+        .get(1)?
+        .as_list()?
+        .iter()
+        .filter_map(|v| v.as_ref_id())
+        .next()?;
+    let (ua, ub) = curve_endpoints(sf, c2)?;
+    let uv = curve_polyline(sf, c2, ua, ub, tp, unsup)?;
+    if uv.len() < 2 {
+        return None;
+    }
+
+    let mut pts: Vec<V3> = uv.iter().map(|q| to3d(q.x, q.y)).collect();
+    // orient the mapped chain to run a -> b, then snap the ends exactly onto
+    // the edge's topological vertices
+    let fwd = a.sub(pts[0]).len() + b.sub(*pts.last()?).len();
+    let rev = a.sub(*pts.last()?).len() + b.sub(pts[0]).len();
+    if rev < fwd {
+        pts.reverse();
+    }
+    *pts.first_mut()? = a;
+    *pts.last_mut()? = b;
+    Some(pts)
+}
+
+/// Discretize a *closed* profile boundary curve (the boundaries of a
+/// CURVE_BOUNDED_SURFACE / swept-area profile: BOUNDARY_CURVE,
+/// OUTER_BOUNDARY_CURVE, a bare CIRCLE, …) into a closed 3D polyline
+/// (first point == last point). The curve carries no edge vertices, so the
+/// discretization is seeded with a point on the curve itself (a == b, which
+/// the closed-curve branches treat as a full turn).
+pub fn boundary_polyline(
+    sf: &StepFile,
+    id: u32,
+    tp: &TessParams,
+    unsup: &mut HashMap<String, usize>,
+) -> Option<Vec<V3>> {
+    let ty = sf.entity_type(id)?;
+    let seed = match ty {
+        "CIRCLE" | "ELLIPSE" => {
+            let p = sf.params(id)?;
+            let f = axis2_placement(sf, p.get(1)?.as_ref_id()?)?;
+            let rx = p.get(2)?.as_f64()?;
+            f.o.add(f.x.scale(rx))
+        }
+        "COMPOSITE_CURVE" | "BOUNDARY_CURVE" | "OUTER_BOUNDARY_CURVE" => {
+            // start of the first segment (oriented by its same_sense flag)
+            let p = sf.params(id)?;
+            let seg = p.get(1)?.as_list()?.first()?.as_ref_id()?;
+            let sp = sf.params(seg)?;
+            let same = sp.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+            let (s, e) = curve_endpoints(sf, sp.get(2)?.as_ref_id()?)?;
+            if same {
+                s
+            } else {
+                e
+            }
+        }
+        _ => curve_endpoints(sf, id)?.0,
+    };
+    let pts = curve_polyline(sf, id, seed, seed, tp, unsup)?;
+    if pts.len() < 3 {
+        return None;
+    }
+    Some(pts)
+}
+
 /// Natural 3D start/end of a *bounded* curve (its own parameterization extent),
 /// used to drive each segment of a `COMPOSITE_CURVE` (whose segments carry no
 /// trim parameters of their own — the parent curve is bounded per WR1).
@@ -1109,7 +1247,10 @@ fn curve_polyline(
             *pts.last_mut()? = b;
             Some(pts)
         }
-        "COMPOSITE_CURVE" => {
+        // BOUNDARY_CURVE / OUTER_BOUNDARY_CURVE (CURVE_BOUNDED_SURFACE and
+        // swept-area profiles) are composite_curve subtypes with identical
+        // parameters — same discretization
+        "COMPOSITE_CURVE" | "BOUNDARY_CURVE" | "OUTER_BOUNDARY_CURVE" => {
             // COMPOSITE_CURVE('', (segments), self_intersect). Each
             // COMPOSITE_CURVE_SEGMENT(transition, same_sense, parent_curve) joins
             // end to end; parent_curve is a bounded_curve (WR1), so it has its own
@@ -1148,10 +1289,24 @@ fn curve_polyline(
             Some(out)
         }
         "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_CURVE" => {
-            // SURFACE_CURVE('', curve_3d, (pcurves), repr) -> follow 3D curve
+            // SURFACE_CURVE('', curve_3d, (pcurves), repr) -> follow the 3D
+            // curve; when it is `$` or unsupported, fall back to an associated
+            // p-curve evaluated through its surface
             let p = sf.params(id)?;
-            curve_polyline(sf, p.get(1)?.as_ref_id()?, a, b, tp, unsup)
+            if let Some(pts) = p
+                .get(1)
+                .and_then(|v| v.as_ref_id())
+                .and_then(|c3| curve_polyline(sf, c3, a, b, tp, unsup))
+            {
+                return Some(pts);
+            }
+            p.get(2)?
+                .as_list()?
+                .iter()
+                .filter_map(|v| v.as_ref_id())
+                .find_map(|pc| pcurve_polyline(sf, pc, a, b, tp, unsup))
         }
+        "PCURVE" => pcurve_polyline(sf, id, a, b, tp, unsup),
         "TRIMMED_CURVE" => {
             // TRIMMED_CURVE('', basis, trim1, trim2, sense, mode): endpoints are
             // already given by the edge vertices, just discretize the basis.
@@ -1285,6 +1440,15 @@ fn sample_bspline_to_polyline(
 ) -> Option<Vec<V3>> {
     if knots.len() != cps.len() + degree + 1 {
         return None;
+    }
+    // A rational curve needs one weight per control point; a truncated or
+    // padded list (or a non-numeric token silently dropped upstream) would
+    // index out of bounds inside the de Boor evaluation. The surface and
+    // curve3 paths validate this at construction — mirror them here.
+    if let Some(w) = &weights {
+        if w.len() != cps.len() {
+            return None;
+        }
     }
     let w = weights.as_deref();
     let t0 = knots[degree];

@@ -329,18 +329,30 @@ fn intersect(a: &[Polygon], b: &[Polygon], eps: f64) -> Vec<Polygon> {
     na.all_polygons()
 }
 
-/// On-plane tolerance for the split: relative to the combined extent of the two
-/// operands, so the boolean behaves the same at any model scale.
+/// On-plane tolerance for the split: relative to the extent of the **smaller**
+/// operand, so the boolean behaves the same at any model scale *and* a thin
+/// feature subtracted from a large body isn't swallowed by a tolerance sized
+/// to the body (a combined-extent eps mis-buckets the thin feature's faces as
+/// coplanar and drops them). Floored relative to the larger operand only to
+/// stay non-zero when one operand is degenerate — no absolute (unit-assuming)
+/// floor.
 fn boolean_eps(a: &[Polygon], b: &[Polygon]) -> f64 {
-    let mut lo = v3(f64::MAX, f64::MAX, f64::MAX);
-    let mut hi = v3(f64::MIN, f64::MIN, f64::MIN);
-    for p in a.iter().chain(b) {
-        for v in &p.vertices {
-            lo = v3(lo.x.min(v.pos.x), lo.y.min(v.pos.y), lo.z.min(v.pos.z));
-            hi = v3(hi.x.max(v.pos.x), hi.y.max(v.pos.y), hi.z.max(v.pos.z));
+    fn diag(polys: &[Polygon]) -> f64 {
+        let mut lo = v3(f64::MAX, f64::MAX, f64::MAX);
+        let mut hi = v3(f64::MIN, f64::MIN, f64::MIN);
+        for p in polys {
+            for v in &p.vertices {
+                lo = v3(lo.x.min(v.pos.x), lo.y.min(v.pos.y), lo.z.min(v.pos.z));
+                hi = v3(hi.x.max(v.pos.x), hi.y.max(v.pos.y), hi.z.max(v.pos.z));
+            }
         }
+        if lo.x > hi.x {
+            return 0.0; // no vertices
+        }
+        hi.sub(lo).len()
     }
-    (hi.sub(lo).len() * 1e-7).max(1e-9)
+    let (da, db) = (diag(a), diag(b));
+    (da.min(db) * 1e-7).max(da.max(db) * 1e-12).max(1e-300)
 }
 
 // ---------------------------------------------------------- primitive meshing
@@ -388,6 +400,53 @@ fn block(f: &Frame, x: f64, y: f64, z: f64) -> Vec<Polygon> {
     faces
         .iter()
         .filter_map(|(idx, n)| flat_face(&idx.map(|i| p[i]), *n))
+        .collect()
+}
+
+/// `right_angular_wedge(position, x, y, z, ltx)`: the trapezoid
+/// (0,0) (x,0) (ltx,z) (0,z) in the local xz-plane, extruded along +y
+/// (ISO 10303-42). `ltx = 0` degenerates the top edge to a line — a
+/// triangular prism; the zero-area top face is dropped.
+fn wedge(f: &Frame, x: f64, y: f64, z: f64, ltx: f64) -> Vec<Polygon> {
+    let c = |i: f64, j: f64, k: f64| f.o.add(f.x.scale(i)).add(f.y.scale(j)).add(f.z.scale(k));
+    let p = [
+        c(0., 0., 0.), // 0
+        c(x, 0., 0.),  // 1
+        c(x, y, 0.),   // 2
+        c(0., y, 0.),  // 3
+        c(0., 0., z),  // 4
+        c(ltx, 0., z), // 5
+        c(ltx, y, z),  // 6
+        c(0., y, z),   // 7
+    ];
+    // slant normal: profile edge (x,0) -> (ltx,z) rotated -90° in the xz-plane
+    let slant = f.x.scale(z).add(f.z.scale(x - ltx)).norm();
+    let quads: [(&[usize], V3); 6] = [
+        (&[0, 3, 2, 1], f.z.scale(-1.0)), // bottom
+        (&[4, 5, 6, 7], f.z),             // top (zero area when ltx = 0)
+        (&[0, 1, 5, 4], f.y.scale(-1.0)), // front y=0 (trapezoid)
+        (&[3, 7, 6, 2], f.y),             // back y=y (trapezoid)
+        (&[0, 4, 7, 3], f.x.scale(-1.0)), // left x=0
+        (&[1, 2, 6, 5], slant),           // slanted face
+    ];
+    quads
+        .iter()
+        .filter_map(|(idx, n)| {
+            // drop repeated corners (ltx = 0 collapses 4≡5 and 6≡7)
+            let mut pts: Vec<V3> = Vec::with_capacity(4);
+            for &i in *idx {
+                if pts.last().map_or(true, |l| l.sub(p[i]).len() > 1e-12) {
+                    pts.push(p[i]);
+                }
+            }
+            while pts.len() > 1 && pts.first().unwrap().sub(*pts.last().unwrap()).len() <= 1e-12 {
+                pts.pop();
+            }
+            if pts.len() < 3 {
+                return None;
+            }
+            flat_face(&pts, *n)
+        })
         .collect()
 }
 
@@ -614,10 +673,28 @@ fn eval_operand(sf: &StepFile, id: u32, tp: &TessParams, depth: u32) -> Option<V
             eval_operand(sf, p.get(1)?.as_ref_id()?, tp, depth + 1)
         }
         "BOOLEAN_RESULT" => {
-            // boolean_result(operator, first_operand, second_operand)
+            // boolean_result(operator, first_operand, second_operand). A
+            // half-space operand is unbounded and can't be meshed standalone:
+            // materialize it as a block clipped to the *other* operand's
+            // bounds (exact within the region where the boolean can matter).
             let op = p.get(1)?.as_enum()?;
-            let a = eval_operand(sf, p.get(2)?.as_ref_id()?, tp, depth + 1)?;
-            let b = eval_operand(sf, p.get(3)?.as_ref_id()?, tp, depth + 1)?;
+            let ia = p.get(2)?.as_ref_id()?;
+            let ib = p.get(3)?.as_ref_id()?;
+            let (a, b) = match (
+                eval_operand(sf, ia, tp, depth + 1),
+                eval_operand(sf, ib, tp, depth + 1),
+            ) {
+                (Some(a), Some(b)) => (a, b),
+                (Some(a), None) => {
+                    let b = half_space_block(sf, ib, &a)?;
+                    (a, b)
+                }
+                (None, Some(b)) => {
+                    let a = half_space_block(sf, ia, &b)?;
+                    (a, b)
+                }
+                (None, None) => return None,
+            };
             let eps = boolean_eps(&a, &b);
             Some(match op {
                 "UNION" => union(&a, &b, eps),
@@ -653,8 +730,76 @@ fn eval_operand(sf: &StepFile, id: u32, tp: &TessParams, depth: u32) -> Option<V
             let f = placement_frame(sf, p.get(1)?.as_ref_id()?)?;
             Some(torus(&f, p.get(2)?.as_f64()?, p.get(3)?.as_f64()?, tp))
         }
-        _ => None, // right_angular_wedge, half_space_solid, brep operand: unmeshed
+        "RIGHT_ANGULAR_WEDGE" => {
+            // ('', position, x, y, z, ltx): trapezoidal profile in the local
+            // xz-plane — (0,0) (x,0) (ltx,z) (0,z) — extruded along y
+            let f = placement_frame(sf, p.get(1)?.as_ref_id()?)?;
+            Some(wedge(
+                &f,
+                p.get(2)?.as_f64()?,
+                p.get(3)?.as_f64()?,
+                p.get(4)?.as_f64()?,
+                p.get(5)?.as_f64()?,
+            ))
+        }
+        _ => None, // half_space_solid (bounded at the boolean), brep operand: unmeshed
     }
+}
+
+/// Materialize a HALF_SPACE_SOLID / BOXED_HALF_SPACE (planar base surface)
+/// as a block: one face on the plane, extending into the material side far
+/// enough to fully cover `other`'s bounding box. Exact wherever the boolean
+/// against `other` can produce geometry; the far faces lie strictly outside
+/// `other` and are cut away. `agreement_flag = .T.` means the surface normal
+/// points *away* from the material (ISO 10303-42).
+fn half_space_block(sf: &StepFile, id: u32, other: &[Polygon]) -> Option<Vec<Polygon>> {
+    let ty = sf.entity_type(id)?;
+    if ty != "HALF_SPACE_SOLID" && ty != "BOXED_HALF_SPACE" {
+        return None;
+    }
+    // ('', base_surface, agreement_flag[, enclosure]) — the BOXED enclosure is
+    // an optimization hint; the plane + flag define the solid
+    let p = sf.params(id)?;
+    let f = match model::surface(sf, p.get(1)?.as_ref_id()?) {
+        Some(crate::geom::Surface::Plane(f)) => f,
+        _ => return None, // non-planar half-space: unmeshed
+    };
+    let agreement = p.get(2).and_then(|v| v.as_bool()).unwrap_or(true);
+
+    // bbox of the bounded operand
+    let mut lo = v3(f64::MAX, f64::MAX, f64::MAX);
+    let mut hi = v3(f64::MIN, f64::MIN, f64::MIN);
+    for poly in other {
+        for v in &poly.vertices {
+            lo = v3(lo.x.min(v.pos.x), lo.y.min(v.pos.y), lo.z.min(v.pos.z));
+            hi = v3(hi.x.max(v.pos.x), hi.y.max(v.pos.y), hi.z.max(v.pos.z));
+        }
+    }
+    if lo.x > hi.x {
+        return None;
+    }
+    let c = lo.add(hi).scale(0.5);
+    let r = hi.sub(lo).len().max(1e-9) * 2.0;
+
+    // block frame: sits on the plane at the lateral projection of the bbox
+    // centre, z into the material (right-handed via y = z × x)
+    let zdir = if agreement { f.z.scale(-1.0) } else { f.z };
+    let xdir = f.x;
+    let ydir = zdir.cross(xdir);
+    let d = c.sub(f.o);
+    let proj = f.o.add(f.x.scale(d.dot(f.x))).add(f.y.scale(d.dot(f.y)));
+    let o = proj.sub(xdir.scale(r)).sub(ydir.scale(r));
+    Some(block(
+        &Frame {
+            o,
+            x: xdir,
+            y: ydir,
+            z: zdir,
+        },
+        2.0 * r,
+        2.0 * r,
+        2.0 * r,
+    ))
 }
 
 /// Fan-triangulate the (convex) result polygons into a `TriMesh` with normals.

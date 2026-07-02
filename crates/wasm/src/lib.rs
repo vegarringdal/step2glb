@@ -123,6 +123,66 @@ pub fn version() -> String {
     concat!("step2glb-wasm ", env!("CARGO_PKG_VERSION")).to_string()
 }
 
+// Freestanding `wasm32-unknown-unknown` has no C++ runtime, so meshoptimizer's
+// C++ `operator new`/`delete` (`_Znwm`/`_ZdlPv`/…) are undefined at link time.
+// Provide minimal versions backed by Rust's global allocator. Only on wasm +
+// `optimize` — on native, libstdc++/libc++ already defines these (defining ours
+// would clash).
+#[cfg(all(feature = "optimize", target_arch = "wasm32"))]
+mod cxx_alloc {
+    use std::alloc::{alloc, dealloc, Layout};
+
+    // Stash the allocation size in a 16-byte header so sizeless `operator
+    // delete` can reconstruct the Layout; 16 also keeps the returned pointer
+    // suitably aligned.
+    const HDR: usize = 16;
+
+    unsafe fn cxx_new(size: usize) -> *mut u8 {
+        let layout = Layout::from_size_align(size + HDR, HDR).unwrap();
+        // SAFETY: layout has non-zero size (size + HDR >= HDR).
+        let base = alloc(layout);
+        if base.is_null() {
+            return base;
+        }
+        (base as *mut usize).write(size);
+        base.add(HDR)
+    }
+
+    unsafe fn cxx_delete(ptr: *mut u8) {
+        if ptr.is_null() {
+            return;
+        }
+        let base = ptr.sub(HDR);
+        let size = (base as *const usize).read();
+        dealloc(base, Layout::from_size_align(size + HDR, HDR).unwrap());
+    }
+
+    #[no_mangle]
+    pub extern "C" fn _Znwm(size: usize) -> *mut u8 {
+        unsafe { cxx_new(size) }
+    }
+    #[no_mangle]
+    pub extern "C" fn _Znam(size: usize) -> *mut u8 {
+        unsafe { cxx_new(size) }
+    }
+    #[no_mangle]
+    pub extern "C" fn _ZdlPv(ptr: *mut u8) {
+        unsafe { cxx_delete(ptr) }
+    }
+    #[no_mangle]
+    pub extern "C" fn _ZdaPv(ptr: *mut u8) {
+        unsafe { cxx_delete(ptr) }
+    }
+    #[no_mangle]
+    pub extern "C" fn _ZdlPvm(ptr: *mut u8, _size: usize) {
+        unsafe { cxx_delete(ptr) }
+    }
+    #[no_mangle]
+    pub extern "C" fn _ZdaPvm(ptr: *mut u8, _size: usize) {
+        unsafe { cxx_delete(ptr) }
+    }
+}
+
 // ---------------------------------------------------- streaming (callback) API
 
 // A JS object the worker provides, backed by OPFS *synchronous* access handles.

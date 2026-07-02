@@ -6,6 +6,7 @@
   "description": "In-browser STEP → GLB demo for step2glb (wasm + OPFS sync handles)",
   "scripts": {
     "build:wasm": "wasm-pack build ../crates/wasm --target web --out-dir ../../wasm-demo/pkg --release",
+    "build:wasm:opt": "wasm-pack build ../crates/wasm --target web --out-dir ../../wasm-demo/pkg --release -- --features optimize",
     "dev": "npm run build:wasm && vite",
     "build": "npm run build:wasm && vite build",
     "build:pages": "VITE_BASE=/step2glb/ npm run build",

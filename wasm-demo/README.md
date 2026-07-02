@@ -8,6 +8,25 @@ All the wasm / OPFS / worker plumbing is wrapped in a single **`StepConvert`**
 class so it is trivial to lift into another app — see
 [Reuse in your own project](#reuse-in-your-own-project).
 
+> **meshopt is dropped in the browser build by default** (the wasm crate builds
+> core `--no-default-features`) — meshes are valid, just un-welded (larger).
+>
+> To compile meshopt *into* the wasm bundle (byte-parity with native), install
+> `clang` and run **`npm run build:wasm:opt`** (= `wasm-pack … -- --features
+> optimize`). No WASI SDK is needed — the `meshopt` crate ships freestanding
+> `include_wasm32` headers, and the wasm crate supplies the `operator
+> new`/`delete` shim. **Verified to build**; it adds only ~30 KB to the release
+> bundle.
+>
+> Building from a **Flatpak-sandboxed** terminal (e.g. VS Code's), where host
+> clang lives under `/run/host`, prefix the build:
+> ```bash
+> CC_wasm32_unknown_unknown=/run/host/usr/bin/clang-22 \
+> AR_wasm32_unknown_unknown=/run/host/usr/bin/ar \
+> LD_LIBRARY_PATH=/run/host/usr/lib64 \
+> npm run build:wasm:opt
+> ```
+
 ## Files
 
 | File | Role |
@@ -106,7 +125,8 @@ Effective in the browser build today:
   Merged accumulates one buffer per color and **can't stream**, so it always
   runs in RAM and **disables the memory slider** — leave it off for large files.
 - **cleanup** — rvm-style position weld. The mesh *simplify* step needs
-  meshoptimizer, which the wasm build omits, so in the browser this is weld +
+  meshoptimizer, which the default wasm build omits (build with
+  `npm run build:wasm:opt` to include it), so in the browser this is weld +
   degenerate-drop only. Welding **drops normals**, so it is **mutually exclusive
   with normals** (selecting one clears the other).
 - **render result** (on by default) — load the GLB into the viewer. Turn it
@@ -185,8 +205,10 @@ need no COOP/COEP.
 - OPFS sync access handles need a **Worker** and a **secure context**
   (`localhost` counts); Vite's dev server is fine. They do **not** require
   COOP/COEP headers (unlike `SharedArrayBuffer`).
-- The browser build drops the meshoptimizer pass (`step2glb-core` is built with
-  `--no-default-features`), so meshes are valid but not weld-optimized.
+- The default browser build drops the meshoptimizer pass (`step2glb-core` is
+  built with `--no-default-features`), so meshes are valid but not
+  weld-optimized. `npm run build:wasm:opt` compiles meshopt in (needs `clang`,
+  see the note at the top).
 - The picked file is **streamed to OPFS** (`blob.stream().pipeTo(writable)`),
   so it never sits whole in main-thread memory. The **streaming** path
   (`convert_streaming`, file > ceiling) then reads it back from OPFS **by range

@@ -91,6 +91,14 @@ impl M4 {
         m
     }
 
+    pub fn translate(t: V3) -> M4 {
+        let mut m = M4::IDENTITY;
+        m.0[12] = t.x;
+        m.0[13] = t.y;
+        m.0[14] = t.z;
+        m
+    }
+
     pub fn mul(self, o: M4) -> M4 {
         let a = &self.0;
         let b = &o.0;
@@ -418,6 +426,12 @@ pub enum Surface {
         curve: Curve3,
         axis: Frame,
     },
+    /// P(u, v) = basis(u, v) + d · n̂(u, v) — same parameter space as the
+    /// basis surface, every point moved along the basis normal
+    Offset {
+        basis: Box<Surface>,
+        d: f64,
+    },
     BSpline(BSplineSurface),
 }
 
@@ -459,6 +473,10 @@ impl Surface {
                     .add(axis.y.scale(px * s + py * c))
                     .add(axis.z.scale(pz))
             }
+            Surface::Offset { basis, d } => {
+                let n = basis.normal(u, v);
+                basis.point(u, v).add(n.scale(*d))
+            }
             Surface::BSpline(b) => b.point(u, v),
         }
     }
@@ -493,6 +511,7 @@ impl Surface {
                 let ((u0, u1), (v0, v1)) = b.domain();
                 ((u1 - u0).max(v1 - v0).max(1e-9)) * 1e-6
             }
+            Surface::Offset { basis, .. } => basis.fd_step(),
             _ => 1e-5,
         }
     }
@@ -699,6 +718,14 @@ impl Surface {
                 (u, best_v)
             }
             Surface::BSpline(b) => newton_invert_bspline(b, p, hint),
+            Surface::Offset { basis, d } => {
+                // seed with the basis inverse of p, then re-invert with the
+                // offset removed along the local normal (one fixed-point step
+                // is enough at offset distances small w.r.t. curvature)
+                let (u0, v0) = basis.uv(p, hint);
+                let n = basis.normal(u0, v0);
+                basis.uv(p.sub(n.scale(*d)), Some((u0, v0)))
+            }
         }
     }
 
@@ -712,6 +739,7 @@ impl Surface {
             | Surface::Torus(..)
             | Surface::Revolution { .. } => Some(std::f64::consts::TAU),
             Surface::Extrusion { curve, .. } => curve.period(),
+            Surface::Offset { basis, .. } => basis.u_period(),
             Surface::BSpline(b) => {
                 if b.closed_u {
                     let ((u0, u1), _) = b.domain();
@@ -726,6 +754,7 @@ impl Surface {
     pub fn v_period(&self) -> Option<f64> {
         match self {
             Surface::Torus(..) => Some(std::f64::consts::TAU),
+            Surface::Offset { basis, .. } => basis.v_period(),
             Surface::Revolution { curve, .. } => curve.period(),
             Surface::BSpline(b) => {
                 if b.closed_v {
@@ -744,6 +773,7 @@ impl Surface {
     /// u an odd number of times are closed against these caps.
     pub fn v_caps(&self) -> Option<(f64, f64)> {
         match self {
+            Surface::Offset { basis, .. } => basis.v_caps(),
             Surface::Sphere(_, _) => {
                 Some((-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2))
             }
@@ -788,6 +818,7 @@ impl Surface {
                 let (t0, t1) = curve.domain();
                 (t1 - t0) / curve.nominal_spans() as f64
             }
+            Surface::Offset { basis, .. } => basis.u_step(defl, max_angle),
             Surface::BSpline(b) => {
                 // loose floor only — the perpendicular sag criterion in
                 // refinement drives the actual density. A hard per-knot-span
@@ -802,6 +833,7 @@ impl Surface {
 
     pub fn v_step(&self, defl: f64, max_angle: f64) -> f64 {
         match self {
+            Surface::Offset { basis, .. } => basis.v_step(defl, max_angle),
             Surface::Sphere(_, r) => angle_step(r.abs(), defl, max_angle),
             Surface::Torus(_, _, min) => angle_step(min.abs(), defl, max_angle),
             Surface::Revolution { curve, .. } => {
@@ -825,6 +857,7 @@ impl Surface {
             Surface::Torus(_, maj, min) => (maj + min).abs() * 2.0,
             Surface::Extrusion { curve, dir } => curve.approx_size() + dir.len(),
             Surface::Revolution { curve, .. } => curve.approx_size() * 2.0,
+            Surface::Offset { basis, d } => basis.approx_size() + 2.0 * d.abs(),
             Surface::BSpline(b) => b.size,
             Surface::Plane(_) => 1.0,
         }
@@ -832,10 +865,11 @@ impl Surface {
 
     /// Whether `uv` runs a numeric (Newton) inversion.
     pub fn uses_newton(&self) -> bool {
-        matches!(
-            self,
-            Surface::Extrusion { .. } | Surface::Revolution { .. } | Surface::BSpline(_)
-        )
+        match self {
+            Surface::Extrusion { .. } | Surface::Revolution { .. } | Surface::BSpline(_) => true,
+            Surface::Offset { basis, .. } => basis.uses_newton(),
+            _ => false,
+        }
     }
 
     /// A quadric (cylinder / cone / sphere / torus): a closed, radius-based
