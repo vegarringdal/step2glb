@@ -6,8 +6,11 @@ use crate::geom::{v3, M4, V3};
 
 #[derive(Default, Clone)]
 pub struct TriMesh {
-    /// xyz interleaved, f32 (glTF-ready)
-    pub positions: Vec<f32>,
+    /// xyz interleaved. Kept in f64 through the whole pipeline (transforms,
+    /// weld, cleanup, recentring) and cast to f32 only at GLB emission, so a
+    /// part authored far from the origin doesn't burn its precision before
+    /// recentring can move the offset onto the node transform.
+    pub positions: Vec<f64>,
     pub normals: Vec<f32>,
     pub indices: Vec<u32>,
     /// when true the indices are line segments (pairs), not triangles — wireframe
@@ -41,8 +44,7 @@ impl TriMesh {
         self.lines = true;
         let base = self.vertex_count() as u32;
         for p in pts {
-            self.positions
-                .extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32]);
+            self.positions.extend_from_slice(&[p.x, p.y, p.z]);
         }
         for i in 0..pts.len() as u32 - 1 {
             self.indices.push(base + i);
@@ -51,8 +53,7 @@ impl TriMesh {
     }
 
     pub fn push_vertex(&mut self, p: V3, n: V3) {
-        self.positions
-            .extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32]);
+        self.positions.extend_from_slice(&[p.x, p.y, p.z]);
         self.normals
             .extend_from_slice(&[n.x as f32, n.y as f32, n.z as f32]);
     }
@@ -82,14 +83,14 @@ impl TriMesh {
         let has_normals = !self.normals.is_empty();
         for i in 0..self.vertex_count() {
             let p = v3(
-                self.positions[i * 3] as f64,
-                self.positions[i * 3 + 1] as f64,
-                self.positions[i * 3 + 2] as f64,
+                self.positions[i * 3],
+                self.positions[i * 3 + 1],
+                self.positions[i * 3 + 2],
             );
             let q = m.xform_point(p);
-            self.positions[i * 3] = q.x as f32;
-            self.positions[i * 3 + 1] = q.y as f32;
-            self.positions[i * 3 + 2] = q.z as f32;
+            self.positions[i * 3] = q.x;
+            self.positions[i * 3 + 1] = q.y;
+            self.positions[i * 3 + 2] = q.z;
 
             if !has_normals {
                 continue;
@@ -123,9 +124,9 @@ impl TriMesh {
             }
             let g = |i: u32| {
                 v3(
-                    self.positions[i as usize * 3] as f64,
-                    self.positions[i as usize * 3 + 1] as f64,
-                    self.positions[i as usize * 3 + 2] as f64,
+                    self.positions[i as usize * 3],
+                    self.positions[i as usize * 3 + 1],
+                    self.positions[i as usize * 3 + 2],
                 )
             };
             let n = g(t[1]).sub(g(t[0])).cross(g(t[2]).sub(g(t[0])));
@@ -156,7 +157,7 @@ impl TriMesh {
     /// rvm_parser_glb does for repeated primitives.
     pub fn content_hash(&self) -> [u8; 16] {
         let mut ctx = md5::Context::new();
-        ctx.consume(as_bytes(&self.positions));
+        ctx.consume(as_bytes_f64(&self.positions));
         ctx.consume(as_bytes(&self.normals));
         ctx.consume(as_bytes_u32(&self.indices));
         ctx.compute().0
@@ -186,7 +187,7 @@ impl TriMesh {
         }
 
         if self.normals.is_empty() {
-            let verts: Vec<[f32; 3]> = self
+            let verts: Vec<[f64; 3]> = self
                 .positions
                 .chunks(3)
                 .map(|c| [c[0], c[1], c[2]])
@@ -200,11 +201,14 @@ impl TriMesh {
             return;
         }
 
+        // explicit `_pad` keeps the repr(C) layout free of hidden padding
+        // bytes — the meshopt weld hashes vertices by their raw bytes
         #[repr(C)]
         #[derive(Clone, Copy, Default, PartialEq)]
         struct Vtx {
-            p: [f32; 3],
+            p: [f64; 3],
             n: [f32; 3],
+            _pad: f32,
         }
 
         let vcount = self.vertex_count();
@@ -221,6 +225,7 @@ impl TriMesh {
                     self.normals[i * 3 + 1],
                     self.normals[i * 3 + 2],
                 ],
+                _pad: 0.0,
             });
         }
         let (verts, indices) = meshopt_pipeline(&verts, &self.indices);
@@ -251,8 +256,10 @@ impl TriMesh {
             return;
         }
         let target = (self.indices.len() as f32 * threshold) as usize;
-        let adapter = meshopt::VertexDataAdapter::new(as_bytes(&self.positions), 12, 0)
-            .expect("vertex adapter");
+        // meshopt's FFI wants f32 positions; decisions on the f32 copy are fine
+        let pos32: Vec<f32> = self.positions.iter().map(|&v| v as f32).collect();
+        let adapter =
+            meshopt::VertexDataAdapter::new(as_bytes(&pos32), 12, 0).expect("vertex adapter");
         let idx = meshopt::simplify(
             &self.indices,
             &adapter,
@@ -265,7 +272,7 @@ impl TriMesh {
         // compact to the surviving vertices, preserving their normals
         let has_normals = !self.normals.is_empty();
         let mut remap: HashMap<u32, u32> = HashMap::new();
-        let mut out_pos: Vec<f32> = Vec::new();
+        let mut out_pos: Vec<f64> = Vec::new();
         let mut out_nrm: Vec<f32> = Vec::new();
         let mut out_idx: Vec<u32> = Vec::with_capacity(idx.len());
         for t in idx.chunks(3) {
@@ -304,21 +311,21 @@ impl TriMesh {
         self.normals.clear();
 
         let scale = 10f64.powi(precision as i32);
-        let qkey = |p: [f32; 3]| {
+        let qkey = |p: [f64; 3]| {
             [
-                (p[0] as f64 * scale).round() as i64,
-                (p[1] as f64 * scale).round() as i64,
-                (p[2] as f64 * scale).round() as i64,
+                (p[0] * scale).round() as i64,
+                (p[1] * scale).round() as i64,
+                (p[2] * scale).round() as i64,
             ]
         };
-        let pos3 = |positions: &[f32], i: u32| -> [f32; 3] {
+        let pos3 = |positions: &[f64], i: u32| -> [f64; 3] {
             let i = i as usize * 3;
             [positions[i], positions[i + 1], positions[i + 2]]
         };
 
         // 1) weld duplicate positions on the quantized grid
         let mut seen: HashMap<[i64; 3], u32> = HashMap::new();
-        let mut pos: Vec<f32> = Vec::new();
+        let mut pos: Vec<f64> = Vec::new();
         let mut idx: Vec<u32> = Vec::with_capacity(self.indices.len());
         for &i in &self.indices {
             let p = pos3(&self.positions, i);
@@ -335,8 +342,9 @@ impl TriMesh {
         #[cfg(feature = "optimize")]
         let idx = {
             let target = (idx.len() as f32 * threshold) as usize;
+            let pos32: Vec<f32> = pos.iter().map(|&v| v as f32).collect();
             let adapter =
-                meshopt::VertexDataAdapter::new(as_bytes(&pos), 12, 0).expect("vertex adapter");
+                meshopt::VertexDataAdapter::new(as_bytes(&pos32), 12, 0).expect("vertex adapter");
             meshopt::simplify(
                 &idx,
                 &adapter,
@@ -352,7 +360,7 @@ impl TriMesh {
         // 3) drop degenerate triangles (repeated index, coincident positions,
         //    near-zero area) and 4) compact the pool to first-use order
         let mut remap: HashMap<u32, u32> = HashMap::new();
-        let mut out_pos: Vec<f32> = Vec::new();
+        let mut out_pos: Vec<f64> = Vec::new();
         let mut out_idx: Vec<u32> = Vec::with_capacity(idx.len());
         for t in idx.chunks(3) {
             if t.len() < 3 || t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
@@ -362,16 +370,8 @@ impl TriMesh {
             if a == b || b == c || c == a {
                 continue;
             }
-            let ab = v3(
-                (b[0] - a[0]) as f64,
-                (b[1] - a[1]) as f64,
-                (b[2] - a[2]) as f64,
-            );
-            let ac = v3(
-                (c[0] - a[0]) as f64,
-                (c[1] - a[1]) as f64,
-                (c[2] - a[2]) as f64,
-            );
+            let ab = v3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+            let ac = v3(c[0] - a[0], c[1] - a[1], c[2] - a[2]);
             if ab.cross(ac).len() * 0.5 < 1e-8 {
                 continue;
             }
@@ -388,9 +388,9 @@ impl TriMesh {
         self.indices = out_idx;
     }
 
-    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
-        let mut mn = [f32::MAX; 3];
-        let mut mx = [f32::MIN; 3];
+    pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        let mut mn = [f64::MAX; 3];
+        let mut mx = [f64::MIN; 3];
         for c in self.positions.chunks(3) {
             for k in 0..3 {
                 mn[k] = mn[k].min(c[k]);
@@ -401,6 +401,16 @@ impl TriMesh {
             (mn, mx) = ([0.0; 3], [0.0; 3]);
         }
         (mn, mx)
+    }
+
+    /// Translate every position by `-c` (f64 math per component). Normals are
+    /// direction vectors and are unaffected.
+    pub fn translate_by_neg(&mut self, c: V3) {
+        for p in self.positions.chunks_mut(3) {
+            p[0] -= c.x;
+            p[1] -= c.y;
+            p[2] -= c.z;
+        }
     }
 }
 
@@ -430,6 +440,9 @@ fn meshopt_pipeline<T: Clone + Copy + Default>(verts: &[T], indices: &[u32]) -> 
     (verts, indices)
 }
 
+pub fn as_bytes_f64(v: &[f64]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 8) }
+}
 pub fn as_bytes(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) }
 }
@@ -497,6 +510,40 @@ impl MeshSet {
         for (_, t) in &mut self.parts {
             t.transform(m);
         }
+    }
+
+    /// Translate the whole set so its bounding-box centre lands at the origin
+    /// and return the removed centre. Keeping vertex coordinates near the
+    /// origin preserves f32 precision in the GLB (glTF positions are f32; a
+    /// part authored ~1e6 units from origin quantizes at ~0.06 units) — the
+    /// centre goes back on the part's node as a translation, where it lives in
+    /// full precision. Also makes translated duplicates byte-identical, so
+    /// they dedup into one instanced mesh.
+    pub fn recenter(&mut self) -> V3 {
+        let mut mn = [f64::MAX; 3];
+        let mut mx = [f64::MIN; 3];
+        for (_, m) in &self.parts {
+            if m.positions.is_empty() {
+                continue;
+            }
+            let (lo, hi) = m.bounds();
+            for k in 0..3 {
+                mn[k] = mn[k].min(lo[k]);
+                mx[k] = mx[k].max(hi[k]);
+            }
+        }
+        if mn[0] > mx[0] {
+            return V3::ZERO;
+        }
+        let c = v3(
+            (mn[0] + mx[0]) * 0.5,
+            (mn[1] + mx[1]) * 0.5,
+            (mn[2] + mx[2]) * 0.5,
+        );
+        for (_, m) in &mut self.parts {
+            m.translate_by_neg(c);
+        }
+        c
     }
 
     pub fn append(&mut self, o: &MeshSet) {

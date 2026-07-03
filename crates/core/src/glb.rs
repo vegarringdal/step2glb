@@ -4,7 +4,7 @@
 //! view. A mesh holds one primitive per color bucket; materials are deduped
 //! across the file with material 0 as the uncolored default.
 
-use crate::geom::M4;
+use crate::geom::{v3, M4, V3};
 use crate::io::{MemSink, MemTemp, OutputHandle, TempHandle};
 use crate::mesh::{as_bytes, as_bytes_u32, quantize_color, MeshSet, TriMesh};
 
@@ -390,6 +390,9 @@ pub struct MergedBuilder {
     buckets: Vec<MergedBucket>,
     /// (id, name, parent id); parent 0 means root (`"*"` in the JSON)
     hierarchy: Vec<(u32, String, u32)>,
+    /// global bbox centre removed from all buckets by [`Self::recenter`];
+    /// emitted as each bucket node's `translation`
+    translation: Option<V3>,
 }
 
 struct MergedBucket {
@@ -434,6 +437,42 @@ impl MergedBuilder {
 
     pub fn bucket_count(&self) -> usize {
         self.buckets.len()
+    }
+
+    /// Translate all buckets so the scene's bounding-box centre lands at the
+    /// origin; the centre is emitted as each bucket node's `translation`.
+    /// Merged geometry is world-baked, so a model sited far from the origin
+    /// (plant/site coordinates) would otherwise burn its f32 mantissa on the
+    /// offset — and viewers jitter at such magnitudes. Call once, after all
+    /// buckets are added.
+    pub fn recenter(&mut self) {
+        let mut mn = [f64::MAX; 3];
+        let mut mx = [f64::MIN; 3];
+        for b in &self.buckets {
+            if b.mesh.positions.is_empty() {
+                continue;
+            }
+            let (lo, hi) = b.mesh.bounds();
+            for k in 0..3 {
+                mn[k] = mn[k].min(lo[k]);
+                mx[k] = mx[k].max(hi[k]);
+            }
+        }
+        if mn[0] > mx[0] {
+            return;
+        }
+        let c = v3(
+            (mn[0] + mx[0]) * 0.5,
+            (mn[1] + mx[1]) * 0.5,
+            (mn[2] + mx[2]) * 0.5,
+        );
+        if c.len() == 0.0 {
+            return;
+        }
+        for b in &mut self.buckets {
+            b.mesh.translate_by_neg(c);
+        }
+        self.translation = Some(c);
     }
 
     /// Distinct draw-call ids that own geometry (one per part color slice).
@@ -522,7 +561,19 @@ impl MergedBuilder {
                 idx_acc,
                 i
             ));
-            nodes_json.push_str(&format!("{{\"name\":\"node{}\",\"mesh\":{}}}", i, i));
+            let translation = match self.translation {
+                Some(c) => format!(
+                    ",\"translation\":[{},{},{}]",
+                    fmt_f64(c.x),
+                    fmt_f64(c.y),
+                    fmt_f64(c.z)
+                ),
+                None => String::new(),
+            };
+            nodes_json.push_str(&format!(
+                "{{\"name\":\"node{}\",\"mesh\":{}{}}}",
+                i, i, translation
+            ));
 
             let mut rec = String::new();
             for (id, start, count) in &b.ranges {
@@ -591,9 +642,23 @@ fn write_primitive(
     let vcount = m.vertex_count();
 
     bin.align(4);
-    let pos_off = bin.append(as_bytes(&m.positions));
-    let (mn, mx) = m.bounds();
-    push_view(views, n_views, pos_off, m.positions.len() * 4, Some(34962));
+    // positions live in f64 through the pipeline; glTF stores f32 — cast here,
+    // and take the accessor min/max from the *cast* values so they match the
+    // stored data exactly
+    let pos32: Vec<f32> = m.positions.iter().map(|&v| v as f32).collect();
+    let mut mn = [f32::MAX; 3];
+    let mut mx = [f32::MIN; 3];
+    for c in pos32.chunks(3) {
+        for k in 0..3 {
+            mn[k] = mn[k].min(c[k]);
+            mx[k] = mx[k].max(c[k]);
+        }
+    }
+    if pos32.is_empty() {
+        (mn, mx) = ([0.0; 3], [0.0; 3]);
+    }
+    let pos_off = bin.append(as_bytes(&pos32));
+    push_view(views, n_views, pos_off, pos32.len() * 4, Some(34962));
     let pos_acc = push_accessor(
         accessors,
         n_acc,

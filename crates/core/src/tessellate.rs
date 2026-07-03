@@ -244,6 +244,22 @@ pub fn tessellate_item(
             tessellate_curve_set(cx, id, color, out, stats);
             true
         }
+        // procedural solids: a planar profile (bounded surface or face)
+        // extruded along a direction / revolved around an axis (AP214
+        // exporters emit these directly)
+        "EXTRUDED_AREA_SOLID"
+        | "REVOLVED_AREA_SOLID"
+        | "EXTRUDED_FACE_SOLID"
+        | "REVOLVED_FACE_SOLID" => match tessellate_swept_area(cx, id, &ty, color, out, stats) {
+            Some(true) => {
+                stats.faces_ok += 1;
+                true
+            }
+            _ => {
+                *stats.unsupported_items.entry(ty.clone()).or_insert(0) += 1;
+                false
+            }
+        },
         // constructive solid geometry: mesh the primitives and evaluate the
         // boolean tree (union / difference / intersection) into one mesh
         "CSG_SOLID"
@@ -252,7 +268,8 @@ pub fn tessellate_item(
         | "RIGHT_CIRCULAR_CYLINDER"
         | "RIGHT_CIRCULAR_CONE"
         | "SPHERE"
-        | "TORUS" => {
+        | "TORUS"
+        | "RIGHT_ANGULAR_WEDGE" => {
             match crate::csg::eval_csg(sf, id, cx.tp) {
                 Some(mesh) if !mesh.is_empty() => {
                     out.bucket(color).append(&mesh);
@@ -273,8 +290,8 @@ pub fn tessellate_item(
         | "DIRECTION" | "VECTOR" => false,
         other => {
             // a representation item we do not tessellate at all — record it so a
-            // silently-empty item (e.g. GEOMETRIC_SET, SWEPT_AREA_SOLID, an
-            // AP242-ed2 TRIANGULATED_FACE) is surfaced rather than vanishing
+            // silently-empty item (e.g. SWEPT_FACE_SOLID, an AP242-ed2
+            // TRIANGULATED_FACE) is surfaced rather than vanishing
             *stats
                 .unsupported_items
                 .entry(other.to_string())
@@ -282,6 +299,238 @@ pub fn tessellate_item(
             false
         }
     }
+}
+
+/// Synthesize the boundary loop of a RECTANGULAR_TRIMMED_SURFACE's u/v window,
+/// for faces that carry no explicit boundary loops (where the window is the
+/// authoritative trim). Window values are in ISO parameter conventions
+/// (angles in the file's plane-angle unit) — [`model::iso_uv`] converts.
+fn rts_window_loop(sf: &StepFile, surf_id: u32, surf: &Surface, tp: &TessParams) -> Option<Loop3> {
+    if sf.entity_type(surf_id)? != "RECTANGULAR_TRIMMED_SURFACE" {
+        return None;
+    }
+    let p = sf.params(surf_id)?;
+    let (u1, u2) = (p.get(2)?.as_f64()?, p.get(3)?.as_f64()?);
+    let (v1, v2) = (p.get(4)?.as_f64()?, p.get(5)?.as_f64()?);
+    let ang = model::file_plane_angle_scale(sf);
+    let map = |u: f64, v: f64| model::iso_uv(surf, ang, u, v);
+    let (cu1, cv1) = map(u1, v1)?;
+    let (cu2, cv2) = map(u2, v2)?;
+
+    let steps = |span: f64, step: f64| -> usize {
+        if !step.is_finite() || step <= 0.0 {
+            1
+        } else {
+            ((span.abs() / step).ceil() as usize).clamp(1, 256)
+        }
+    };
+    let nu = steps(cu2 - cu1, surf.u_step(tp.deflection, tp.max_angle));
+    let nv = steps(cv2 - cv1, surf.v_step(tp.deflection, tp.max_angle));
+
+    // rectangle perimeter in ISO uv, counter-clockwise, closed
+    let mut pts: Vec<V3> = Vec::with_capacity(2 * (nu + nv) + 1);
+    let mut emit = |u: f64, v: f64| {
+        let (cu, cv) = map(u, v).unwrap();
+        pts.push(surf.point(cu, cv));
+    };
+    for i in 0..nu {
+        emit(u1 + (u2 - u1) * i as f64 / nu as f64, v1);
+    }
+    for i in 0..nv {
+        emit(u2, v1 + (v2 - v1) * i as f64 / nv as f64);
+    }
+    for i in 0..nu {
+        emit(u2 - (u2 - u1) * i as f64 / nu as f64, v2);
+    }
+    for i in 0..nv {
+        emit(u1, v2 - (v2 - v1) * i as f64 / nv as f64);
+    }
+    emit(u1, v1);
+    Some(Loop3 { pts })
+}
+
+/// EXTRUDED_AREA_SOLID / REVOLVED_AREA_SOLID: a planar profile (a
+/// CURVE_BOUNDED_SURFACE whose basis is a PLANE) swept along a direction or
+/// around an axis. The two caps reuse the planar face pipeline
+/// ([`face_to_mesh`]); the walls are exact quad strips with flat per-quad
+/// normals (the materials are double-sided, so loop orientation only affects
+/// shading side, not visibility). Returns `Some(true)` when triangles were
+/// produced, `None`/`Some(false)` for a profile we can't handle (non-planar
+/// basis, undiscretizable boundary) — the caller tallies it as unsupported.
+fn tessellate_swept_area(
+    cx: &Ctx,
+    id: u32,
+    ty: &str,
+    color: Option<[f32; 4]>,
+    out: &mut MeshSet,
+    stats: &mut TessStats,
+) -> Option<bool> {
+    let sf = cx.sf;
+    let tp = cx.tp;
+    let p = sf.params(id)?;
+
+    // the planar profile: either a CURVE_BOUNDED_SURFACE (swept_area_solid,
+    // '', basis, (boundaries), implicit) or a FACE_SURFACE / ADVANCED_FACE
+    // (swept_face_solid, '', (bounds), surface, same_sense)
+    let area = p.get(1)?.as_ref_id()?;
+    let (frame, loops): (Frame, Vec<Loop3>) = match sf.entity_type(area)? {
+        "CURVE_BOUNDED_SURFACE" => {
+            let ap = sf.params(area)?;
+            let frame = match model::surface(sf, ap.get(1)?.as_ref_id()?) {
+                Some(Surface::Plane(f)) => f,
+                _ => return None, // non-planar swept profile: not handled
+            };
+            let loops = ap
+                .get(2)?
+                .as_list()?
+                .iter()
+                .filter_map(|b| b.as_ref_id())
+                .filter_map(|bid| {
+                    model::boundary_polyline(sf, bid, tp, &mut stats.unsupported_curves)
+                        .map(|pts| Loop3 { pts })
+                })
+                .collect();
+            (frame, loops)
+        }
+        "FACE_SURFACE" | "ADVANCED_FACE" => {
+            let ap = sf.params(area)?;
+            let frame = match model::surface(sf, ap.get(2)?.as_ref_id()?) {
+                Some(Surface::Plane(f)) => f,
+                _ => return None,
+            };
+            let bounds = ap.get(1)?.as_list()?.to_vec();
+            let loops = build_loops3d(sf, &bounds, tp, &mut stats.unsupported_curves);
+            (frame, loops)
+        }
+        _ => return None,
+    };
+    if loops.is_empty() {
+        return None;
+    }
+    // the wall strips walk consecutive point pairs, so every loop must be
+    // explicitly closed (first point repeated at the end) — face-bound loops
+    // from build_loops3d are not
+    let loops: Vec<Loop3> = loops
+        .into_iter()
+        .map(|mut l| {
+            if l.pts.len() >= 2 && l.pts.first() != l.pts.last() {
+                l.pts.push(l.pts[0]);
+            }
+            l
+        })
+        .collect();
+
+    let mesh = out.bucket(color);
+
+    // one flat-shaded wall quad (two triangles, four dedicated vertices)
+    let quad = |mesh: &mut TriMesh, a: V3, b: V3, c: V3, d: V3| {
+        let n = b.sub(a).cross(d.sub(a));
+        if n.len() < 1e-30 {
+            return;
+        }
+        let n = n.norm();
+        let base = mesh.vertex_count() as u32;
+        for q in [a, b, c, d] {
+            mesh.push_vertex(q, n);
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+
+    if ty.starts_with("EXTRUDED") {
+        // ('', swept_area | swept_face, extruded_direction, depth)
+        let dir = model::direction(sf, p.get(2)?.as_ref_id()?)?.norm();
+        let depth = p.get(3)?.as_f64()?;
+        let v = dir.scale(depth);
+        let sgn = frame.z.dot(v);
+
+        // caps: profile plane and its translate; same_sense picks the outward
+        // normal (away from the solid on each side)
+        let _ = face_to_mesh(&Surface::Plane(frame), &loops, tp, sgn < 0.0, mesh);
+        let top_frame = Frame {
+            o: frame.o.add(v),
+            ..frame
+        };
+        let top: Vec<Loop3> = loops
+            .iter()
+            .map(|l| Loop3 {
+                pts: l.pts.iter().map(|q| q.add(v)).collect(),
+            })
+            .collect();
+        let _ = face_to_mesh(&Surface::Plane(top_frame), &top, tp, sgn > 0.0, mesh);
+
+        for l in &loops {
+            for w in l.pts.windows(2) {
+                quad(mesh, w[0], w[1], w[1].add(v), w[0].add(v));
+            }
+        }
+    } else {
+        // REVOLVED_AREA/FACE_SOLID ('', profile, axis AXIS1_PLACEMENT, angle)
+        let axis = model::axis1_placement(sf, p.get(2)?.as_ref_id()?)?;
+        let angle = p.get(3)?.as_f64()? * model::file_plane_angle_scale(sf);
+        if angle == 0.0 {
+            return None;
+        }
+        let rot = |q: V3, t: f64| -> V3 {
+            let d = q.sub(axis.o);
+            let (c, s) = (t.cos(), t.sin());
+            let px = d.dot(axis.x);
+            let py = d.dot(axis.y);
+            let pz = d.dot(axis.z);
+            axis.o
+                .add(axis.x.scale(px * c - py * s))
+                .add(axis.y.scale(px * s + py * c))
+                .add(axis.z.scale(pz))
+        };
+        let rmax = loops
+            .iter()
+            .flat_map(|l| l.pts.iter())
+            .map(|q| {
+                let d = q.sub(axis.o);
+                d.sub(axis.z.scale(d.dot(axis.z))).len()
+            })
+            .fold(0.0f64, f64::max);
+        let step = angle_step(rmax.max(1e-9), tp.deflection, tp.max_angle);
+        let nseg = ((angle.abs() / step).ceil() as usize).clamp(2, 720);
+        let full = angle.abs() >= std::f64::consts::TAU * (1.0 - 1e-9);
+
+        if !full {
+            // start / end caps on the profile plane and its rotated copy
+            let _ = face_to_mesh(&Surface::Plane(frame), &loops, tp, true, mesh);
+            let rot_dir = |d: V3| rot(axis.o.add(d), angle).sub(axis.o);
+            let end_frame = Frame {
+                o: rot(frame.o, angle),
+                x: rot_dir(frame.x),
+                y: rot_dir(frame.y),
+                z: rot_dir(frame.z),
+            };
+            let end: Vec<Loop3> = loops
+                .iter()
+                .map(|l| Loop3 {
+                    pts: l.pts.iter().map(|q| rot(*q, angle)).collect(),
+                })
+                .collect();
+            let _ = face_to_mesh(&Surface::Plane(end_frame), &end, tp, true, mesh);
+        }
+
+        for l in &loops {
+            for w in l.pts.windows(2) {
+                for k in 0..nseg {
+                    let t0 = angle * k as f64 / nseg as f64;
+                    let t1 = angle * (k + 1) as f64 / nseg as f64;
+                    quad(
+                        mesh,
+                        rot(w[0], t0),
+                        rot(w[1], t0),
+                        rot(w[1], t1),
+                        rot(w[0], t1),
+                    );
+                }
+            }
+        }
+    }
+
+    Some(!mesh.is_empty())
 }
 
 /// Emit a `GEOMETRIC_CURVE_SET` / `GEOMETRIC_SET` as wireframe: discretize each
@@ -566,6 +815,7 @@ fn tessellate_faces(
 // --------------------------------------------------------------------- face
 
 /// One boundary loop in 3D plus the orientation it carries in the file.
+#[derive(Clone)]
 struct Loop3 {
     /// boundary polyline with FACE_BOUND orientation already applied
     pts: Vec<V3>,
@@ -601,8 +851,16 @@ fn tessellate_face(
 
     let loops3d = build_loops3d(sf, &bounds, tp, &mut stats.unsupported_curves);
     if loops3d.is_empty() {
-        // full closed quadric with no bounds: tessellate the whole domain
         if let Some(s) = &surf {
+            // a RECTANGULAR_TRIMMED_SURFACE with no boundary loops: the u/v
+            // window *is* the trim — synthesize its boundary loop
+            if let Some(wl) = rts_window_loop(sf, surf_id, s, tp) {
+                if face_to_mesh(s, &[wl], tp, same_sense, mesh).is_ok() {
+                    stats.faces_ok += 1;
+                    return;
+                }
+            }
+            // full closed quadric with no bounds: tessellate the whole domain
             if tessellate_unbounded(s, tp, same_sense, mesh) {
                 stats.faces_ok += 1;
                 return;
@@ -1007,14 +1265,28 @@ fn face_to_mesh(
     // projecting it would map the stray edge to a wild parameter and explode
     // the face into a spike. Tolerance is the surface's own size — orders of
     // magnitude above any real vertex/tolerance slop, so valid faces pass.
+    // The floor for near-degenerate surfaces is the tessellation deflection
+    // (already expressed in the file's length unit), not an absolute 1.0:
+    // a metre-unit file would otherwise clamp the tolerance to a full metre
+    // and let the malformed-edge spikes this guard exists for sail through.
+    let salvaged: Vec<Loop3>;
+    let mut loops3d = loops3d;
     if surf.is_quadric() {
-        let tol = surf.approx_size().max(1.0);
-        if loops3d
-            .iter()
-            .flat_map(|l| l.pts.iter())
-            .any(|&p| surf.point_residual(p) > tol)
-        {
-            return Err("face boundary does not lie on its surface (malformed)");
+        let tol = surf.approx_size().max(tp.deflection);
+        let off_surface = |l: &Loop3| l.pts.iter().any(|&p| surf.point_residual(p) > tol);
+        if loops3d.iter().any(off_surface) {
+            // salvage: when only *some* loops are poisoned (an edge from an
+            // adjacent face leaked into an inner bound), drop those loops and
+            // keep the face; only an entirely-poisoned boundary is rejected
+            salvaged = loops3d
+                .iter()
+                .filter(|l| !off_surface(l))
+                .cloned()
+                .collect();
+            if salvaged.is_empty() {
+                return Err("face boundary does not lie on its surface (malformed)");
+            }
+            loops3d = &salvaged;
         }
     }
 
@@ -1945,7 +2217,12 @@ fn tessellate_periodic_winding(
     // spurious area. The choice of cap is forced by the surface, not the
     // interior flag:
     //   • two finite caps (sphere): both sides are finite lunes — here the
-    //     interior sense does pick which pole to close toward.
+    //     interior sense does pick which pole to close toward. This is the
+    //     spec convention (loop CCW around the interior iff same_sense), and
+    //     a signed-area check on the closed polygon is mathematically
+    //     equivalent to it — so an exporter with an inverted same_sense flag
+    //     closes toward the wrong pole and there is no independent signal to
+    //     detect that. Deliberately not "fixed" heuristically.
     //   • one finite cap (cone apex): only the capped (tip) side is finite (the
     //     uncapped side runs to infinity and can't be a face), so close toward
     //     the apex regardless of the interior flag.

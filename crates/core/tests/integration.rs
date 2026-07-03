@@ -1554,7 +1554,10 @@ fn merged_output_is_y_up() {
         .as_u64()
         .unwrap() as usize;
     let acc = &json["accessors"][pos_acc];
-    let g = |k: &str, i: usize| acc[k][i].as_f64().unwrap();
+    // recentring puts the scene's bbox centre on the node translation —
+    // compose it back so the assertions stay in world coordinates
+    let t = |i: usize| json["nodes"][0]["translation"][i].as_f64().unwrap_or(0.0);
+    let g = |k: &str, i: usize| acc[k][i].as_f64().unwrap() + t(i);
     // chord vertices lie on the cylinder but not exactly at angle pi, so the
     // radial extents carry the chordal sag; the axial extent (now y) is exact
     assert!((g("min", 0) - -5.0).abs() < 0.1 && (g("max", 0) - 5.0).abs() < 0.1);
@@ -1591,7 +1594,8 @@ fn merged_without_rotation_keeps_z_up() {
         .as_u64()
         .unwrap() as usize;
     let acc = &json["accessors"][pos_acc];
-    let g = |k: &str, i: usize| acc[k][i].as_f64().unwrap();
+    let t = |i: usize| json["nodes"][0]["translation"][i].as_f64().unwrap_or(0.0);
+    let g = |k: &str, i: usize| acc[k][i].as_f64().unwrap() + t(i);
     assert!((g("min", 2) - 0.0).abs() < 1e-3 && (g("max", 2) - 10.0).abs() < 1e-3);
 }
 
@@ -1919,4 +1923,185 @@ fn zero_area_slit_plane_is_degenerate_not_failed() {
         stats.degenerate_faces >= 1,
         "the slit face is counted degenerate"
     );
+}
+
+// ------------------------------------------------------- swept-area solids
+
+#[test]
+fn extruded_area_solid_makes_a_closed_cylinder() {
+    // circle profile r=5 on z=0 extruded +z by 10: caps 2·π·25, wall 2π·5·10
+    let sf = load("extruded_area_solid.step");
+    let (set, stats) = tessellate_all(&sf, &["EXTRUDED_AREA_SOLID"]);
+    assert_eq!(stats.faces_ok, 1, "extrusion should tessellate");
+    assert!(
+        stats.unsupported_items.is_empty(),
+        "{:?}",
+        stats.unsupported_items
+    );
+    let m = &set.parts[0].1;
+    let (mn, mx) = m.bounds();
+    assert!((mn[0] as f64 + 5.0).abs() < 0.1 && (mx[0] as f64 - 5.0).abs() < 0.1);
+    assert!((mn[1] as f64 + 5.0).abs() < 0.1 && (mx[1] as f64 - 5.0).abs() < 0.1);
+    assert!((mn[2] as f64).abs() < 1e-6 && (mx[2] as f64 - 10.0).abs() < 1e-6);
+    let want = 2.0 * std::f64::consts::PI * 25.0 + 2.0 * std::f64::consts::PI * 5.0 * 10.0;
+    let got = total_area(m);
+    assert!(
+        (got - want).abs() / want < 0.02,
+        "area {got} vs analytic {want}"
+    );
+}
+
+#[test]
+fn revolved_area_solid_makes_a_square_section_ring() {
+    // 4x6 rectangle at r=10..14 revolved a full turn around z
+    let sf = load("revolved_area_solid.step");
+    let (set, stats) = tessellate_all(&sf, &["REVOLVED_AREA_SOLID"]);
+    assert_eq!(stats.faces_ok, 1, "revolution should tessellate");
+    assert!(
+        stats.unsupported_items.is_empty(),
+        "{:?}",
+        stats.unsupported_items
+    );
+    let m = &set.parts[0].1;
+    let (mn, mx) = m.bounds();
+    assert!((mn[0] as f64 + 14.0).abs() < 0.2 && (mx[0] as f64 - 14.0).abs() < 0.2);
+    assert!((mn[1] as f64 + 14.0).abs() < 0.2 && (mx[1] as f64 - 14.0).abs() < 0.2);
+    assert!((mn[2] as f64).abs() < 1e-6 && (mx[2] as f64 - 6.0).abs() < 1e-6);
+    // walls: 2π·14·6 + 2π·10·6, caps: 2·π·(14²−10²)
+    let tau = std::f64::consts::TAU;
+    let want = tau * 14.0 * 6.0 + tau * 10.0 * 6.0 + tau * (14.0 * 14.0 - 10.0 * 10.0);
+    let got = total_area(m);
+    assert!(
+        (got - want).abs() / want < 0.02,
+        "area {got} vs analytic {want}"
+    );
+}
+
+#[test]
+fn hierarchical_recentring_moves_bbox_centre_to_node_translation() {
+    // a triangle sited far from the origin must come out with near-origin
+    // vertex data; the offset rides on a node transform instead
+    let sf = load("triangle.step");
+    let (set, _) = tessellate_all(&sf, &["ADVANCED_FACE"]);
+    let mut set = set;
+    let c = set.recenter();
+    let m = &set.parts[0].1;
+    let (mn, mx) = m.bounds();
+    for k in 0..3 {
+        assert!(
+            (mn[k] + mx[k]).abs() < 1e-3,
+            "recentred bbox not centred on origin: {mn:?} {mx:?}"
+        );
+    }
+    // original triangle spans 0..10 in x/y -> centre (5, 5, 0)
+    assert!((c.x - 5.0).abs() < 1e-6 && (c.y - 5.0).abs() < 1e-6 && c.z.abs() < 1e-6);
+}
+
+#[test]
+fn pcurve_only_edges_tessellate_through_the_surface() {
+    // a plane triangle whose edges carry only 2D p-curves (no 3D geometry)
+    let sf = load("pcurve_edges.step");
+    let (set, stats) = tessellate_all(&sf, &["ADVANCED_FACE"]);
+    assert_eq!(stats.faces_ok, 1);
+    assert!(
+        stats.unsupported_curves.is_empty(),
+        "{:?}",
+        stats.unsupported_curves
+    );
+    let got = total_area(&set.parts[0].1);
+    assert!((got - 50.0).abs() < 1e-6, "area {got} vs 50");
+}
+
+#[test]
+fn offset_surface_face_tessellates_at_the_offset() {
+    // 10x10 square on OFFSET_SURFACE(plane z=0, d=5): area 100 at z=5
+    let sf = load("offset_surface.step");
+    let (set, stats) = tessellate_all(&sf, &["ADVANCED_FACE"]);
+    assert_eq!(stats.faces_ok, 1);
+    let m = &set.parts[0].1;
+    let (mn, mx) = m.bounds();
+    assert!(
+        (mn[2] - 5.0).abs() < 1e-9 && (mx[2] - 5.0).abs() < 1e-9,
+        "z {mn:?} {mx:?}"
+    );
+    let got = total_area(m);
+    assert!((got - 100.0).abs() < 1e-6, "area {got} vs 100");
+}
+
+#[test]
+fn rts_window_without_loops_trims_the_surface() {
+    // quarter cylinder r=5, v 0..10, no boundary loops: area r·(π/2)·10
+    let sf = load("rts_window.step");
+    let (set, stats) = tessellate_all(&sf, &["ADVANCED_FACE"]);
+    assert_eq!(stats.faces_ok, 1);
+    let m = &set.parts[0].1;
+    let want = 5.0 * std::f64::consts::FRAC_PI_2 * 10.0;
+    let got = total_area(m);
+    assert!((got - want).abs() / want < 0.01, "area {got} vs {want}");
+    let (mn, mx) = m.bounds();
+    assert!(
+        mn[0] > -0.1 && (mx[0] - 5.0).abs() < 0.1,
+        "x range {mn:?} {mx:?}"
+    );
+    assert!((mx[2] - 10.0).abs() < 1e-6 && mn[2].abs() < 1e-6);
+}
+
+#[test]
+fn csg_half_space_cuts_a_block_in_half() {
+    // 10³ block minus the half-space above z=5 (agreement .F. → material on
+    // the +normal side) leaves the lower 10x10x5 half
+    let sf = load("csg_halfspace_cut.step");
+    let (set, stats) = tessellate_all(&sf, &["BOOLEAN_RESULT"]);
+    assert_eq!(stats.faces_ok, 1, "{:?}", stats.unsupported_items);
+    let m = &set.parts[0].1;
+    let vol = signed_volume(m);
+    assert!((vol - 500.0).abs() < 1.0, "volume {vol} vs 500");
+    let (mn, mx) = m.bounds();
+    assert!(
+        (mx[2] - 5.0).abs() < 1e-6 && mn[2].abs() < 1e-6,
+        "z {mn:?} {mx:?}"
+    );
+}
+
+#[test]
+fn csg_right_angular_wedge_has_trapezoid_volume() {
+    // x=10, y=6, z=4, ltx=3: profile area 4·(10+3)/2 = 26, volume 156
+    let sf = load("csg_wedge.step");
+    let (set, stats) = tessellate_all(&sf, &["RIGHT_ANGULAR_WEDGE"]);
+    assert_eq!(stats.faces_ok, 1, "{:?}", stats.unsupported_items);
+    let vol = signed_volume(&set.parts[0].1);
+    assert!((vol - 156.0).abs() < 1e-6, "volume {vol} vs 156");
+}
+
+#[test]
+fn extruded_face_solid_makes_a_closed_box() {
+    // 8x6 rectangular face extruded +z by 5: area 2·48 + 2·(8+6)·5 = 236
+    let sf = load("extruded_face_solid.step");
+    let (set, stats) = tessellate_all(&sf, &["EXTRUDED_FACE_SOLID"]);
+    assert_eq!(stats.faces_ok, 1, "{:?}", stats.unsupported_items);
+    let got = total_area(&set.parts[0].1);
+    assert!((got - 236.0).abs() < 1e-6, "area {got} vs 236");
+}
+
+#[test]
+fn poisoned_inner_loop_is_salvaged_not_fatal() {
+    // the cylinder band plus a third loop whose circle sits 200 units off the
+    // surface (a leaked edge from another face): the bad loop is dropped and
+    // the band still tessellates with its full area
+    let sf = load("cylinder_band_poisoned_loop.step");
+    let (set, stats) = tessellate_all(&sf, &["SHELL_BASED_SURFACE_MODEL"]);
+    assert_eq!(stats.faces_ok, 1, "failed: {:?}", stats.failed_surfaces);
+    let want = std::f64::consts::TAU * 5.0 * 10.0;
+    let got = total_area(&set.parts[0].1);
+    assert!((got - want).abs() / want < 0.02, "area {got} vs {want}");
+}
+
+#[test]
+fn surface_style_rendering_resolves_color_and_transparency() {
+    // SURFACE_STYLE_RENDERING_WITH_PROPERTIES: blue at 25% transparency
+    let sf = load("rendering_style.step");
+    let colors = styles::build_color_map(&sf);
+    let c = colors.get(&23).expect("solid #23 should be styled");
+    assert_eq!(&c[..3], &[0.0, 0.0, 1.0]);
+    assert!((c[3] - 0.75).abs() < 1e-6, "alpha {}", c[3]);
 }

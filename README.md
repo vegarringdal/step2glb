@@ -28,7 +28,8 @@ See [Crates](#crates) for the layout.
   `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` +
   `ITEM_DEFINED_TRANSFORMATION` (both simple and complex-instance forms).
 - **Tessellates B-rep geometry**: planes, the quadrics (cylinder / cone /
-  sphere / torus), surfaces of linear extrusion and revolution, and
+  sphere / torus), surfaces of linear extrusion and revolution, offset
+  surfaces (`OFFSET_SURFACE` — basis + distance along the normal), and
   (rational) B-spline / NURBS surfaces. A face whose boundary is a rectangle
   in parameter space (a full patch or a rectangular sub-patch) is meshed as a
   **structured grid over its (u,v) domain** — the standard, fold-free way to
@@ -63,13 +64,24 @@ See [Crates](#crates) for the layout.
   radians (which would flatten a 45° cone into a near-planar disk). A quadric
   face whose boundary points do not actually lie on its declared surface (a
   malformed export — a bounding circle off the axis, a vertex at the wrong
-  radius) is rejected as malformed rather than meshed into a spurious disk or
-  spike.
+  radius) is **salvaged loop-by-loop**: only the poisoned loops are dropped
+  and the face keeps its valid boundary; a face whose entire boundary is off
+  the surface is rejected rather than meshed into a spurious disk or spike.
+  Edges whose 3D curve is omitted (`$`) or unsupported fall back to the
+  file's 2D **p-curves** evaluated through the surface (`PCURVE` /
+  `SURFACE_CURVE` associated geometry) before resorting to a straight chord.
+- **Meshes procedural solids**: `EXTRUDED_AREA_SOLID` / `REVOLVED_AREA_SOLID`
+  (a planar `CURVE_BOUNDED_SURFACE` profile swept along a direction or around
+  an axis) and their `*_FACE_SOLID` siblings — caps through the planar face
+  pipeline, walls as exact quad strips; revolutions honour the file's
+  plane-angle unit and skip caps on full turns.
 - **Reads AP242 tessellated geometry** (`TRIANGULATED_FACE_SET`,
   `TESSELLATED_SOLID`, …) verbatim, and resolves `MAPPED_ITEM` instancing.
 - **Reads colors**: `STYLED_ITEM` / `OVER_RIDING_STYLED_ITEM` presentation
   chains (both `COLOUR_RGB` and named pre-defined colours, plus
-  `SURFACE_STYLE_TRANSPARENT` folded into the material alpha) are resolved per
+  `SURFACE_STYLE_TRANSPARENT` — also inside
+  `SURFACE_STYLE_RENDERING_WITH_PROPERTIES` — folded into the material alpha)
+  are resolved per
   solid/shell/face and become per-color glTF primitives with their own PBR
   materials (deduplicated across the file).
 - **Deduplicates meshes** two ways: per `PRODUCT_DEFINITION` (one mesh shared
@@ -78,7 +90,12 @@ See [Crates](#crates) for the layout.
 - **Optimizes** every mesh with meshoptimizer: vertex weld → degenerate
   triangle removal → vertex-cache → vertex-fetch.
 - **Writes a single `.glb`**: full node hierarchy with instance matrices,
-  shared meshes, `POSITION` (plus `NORMAL` only with `--normals` — off by
+  shared meshes — geometry is carried in **f64** through the whole pipeline
+  and each part is **re-centred on its bounding box** before the final f32
+  cast (the offset rides on the node transform, in merged mode on the bucket
+  nodes), so models sited far from the origin keep their precision and don't
+  jitter in viewers; re-centring also lets translated duplicates dedup into
+  one instanced mesh — `POSITION` (plus `NORMAL` only with `--normals` — off by
   default) + 32-bit indices, and a root transform
   node converting the file's `LENGTH_UNIT` (mm, cm, m, inch, …) to meters
   and the Z-up engineering convention to glTF's Y-up (STEP has no up-axis
@@ -106,7 +123,7 @@ else is a thin shell over it:
 | [`crates/core`](crates/core) — `step2glb-core` | library (import name `step2glb`) | the whole engine: Part-21 reader, geometry/NURBS, tessellation, CSG, the GLB writer, the three sync **I/O handle** traits and the one-call [`convert()`](crates/core/src/convert.rs). No CLI dependency. Cargo features: `optimize` (meshoptimizer, default) and `mmap` (memory-map input, default) — both off under `--no-default-features`. |
 | [`crates/cli`](crates/cli) — `step2glb-cli` | binary `step2glb` | the command-line converter: `clap`, memory-mapped input, on-disk spill (`--memory-threshold`). |
 | [`crates/capi`](crates/capi) — `step2glb-capi` | `cdylib` + `staticlib` | a C ABI (`step2glb_convert` / `step2glb_free`) for embedding in C/C++/Python/… |
-| [`crates/wasm`](crates/wasm) — `step2glb-wasm` | `cdylib` | the WebAssembly build (`convert_step_to_glb`), core compiled `--no-default-features`. |
+| [`crates/wasm`](crates/wasm) — `step2glb-wasm` | `cdylib` | the WebAssembly build (`convert_step_to_glb`), core compiled `--no-default-features`. Opt-in `optimize` feature compiles the C++ meshoptimizer into the wasm bundle (needs `clang`, no WASI SDK — see [wasm-demo/README](wasm-demo/README.md)). |
 | [`wasm-demo/`](wasm-demo) | Vite app | an in-browser STEP → GLB demo: a Web Worker + OPFS **synchronous** access handles around the wasm core, rendered with `<model-viewer>`. |
 
 Plain `cargo build` / `cargo test` operate on the native crates (core, cli,
@@ -175,7 +192,9 @@ cd wasm-demo && npm install && npm run dev   # wasm-pack build + Vite dev server
 ```
 
 The wasm exports `convert_step_to_glb(bytes) -> { glb, info }` (`info` is the
-JSON diagnostics report). The browser build drops meshopt/mmap. The demo writes
+JSON diagnostics report). The default browser build drops meshopt/mmap;
+`npm run build:wasm:opt` (needs `clang`, no WASI SDK) compiles the C++
+meshoptimizer into the bundle for byte-parity with native. The demo writes
 the upload to OPFS on the main thread, hands the worker a path, and the worker
 does all sync-handle I/O — see [`wasm-demo/README.md`](wasm-demo/README.md).
 
@@ -463,10 +482,10 @@ let asm = step2glb::hierarchy::build(&sf);
 
 | Kind      | Supported                                                                  |
 | --------- | -------------------------------------------------------------------------- |
-| Solids    | `MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, `FACETED_BREP`, `SHELL_BASED_SURFACE_MODEL`, `FACE_BASED_SURFACE_MODEL` |
-| CSG       | `CSG_SOLID` / `BOOLEAN_RESULT` (`union` / `intersection` / `difference`) over the primitives `BLOCK`, `RIGHT_CIRCULAR_CYLINDER`, `RIGHT_CIRCULAR_CONE`, `SPHERE`, `TORUS` — evaluated by a BSP-tree mesh boolean (`right_angular_wedge`, `half_space_solid` and B-rep operands not yet meshed) |
-| Surfaces  | `PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`, `SURFACE_OF_LINEAR_EXTRUSION`, `SURFACE_OF_REVOLUTION`, `B_SPLINE_SURFACE_WITH_KNOTS` incl. the rational complex-instance form, `UNIFORM_SURFACE` / `QUASI_UNIFORM_SURFACE` / `BEZIER_SURFACE` (implied knots synthesized), `RECTANGULAR_TRIMMED_SURFACE` (resolved to its basis surface) (+ near-planar fallback via Newell plane fit) |
-| Curves    | `LINE`, `CIRCLE`, `ELLIPSE`, `HYPERBOLA`, `PARABOLA`, `B_SPLINE_CURVE_WITH_KNOTS` (incl. rational complex form), `UNIFORM_CURVE` / `QUASI_UNIFORM_CURVE` / `BEZIER_CURVE` (implied knots synthesized), `POLYLINE`, `TRIMMED_CURVE`, `COMPOSITE_CURVE` (+ `COMPOSITE_CURVE_SEGMENT`), `SURFACE_CURVE`/`SEAM_CURVE` (via 3D curve); a null (`$`) or otherwise unresolved/unsupported edge curve falls back to a straight segment between the edge vertices (and is tallied in the report) |
+| Solids    | `MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, `FACETED_BREP`, `SHELL_BASED_SURFACE_MODEL`, `FACE_BASED_SURFACE_MODEL`, `EXTRUDED_AREA_SOLID` / `REVOLVED_AREA_SOLID` / `EXTRUDED_FACE_SOLID` / `REVOLVED_FACE_SOLID` (planar profiles) |
+| CSG       | `CSG_SOLID` / `BOOLEAN_RESULT` (`union` / `intersection` / `difference`) over the primitives `BLOCK`, `RIGHT_CIRCULAR_CYLINDER`, `RIGHT_CIRCULAR_CONE`, `SPHERE`, `TORUS`, `RIGHT_ANGULAR_WEDGE` — evaluated by a BSP-tree mesh boolean; `HALF_SPACE_SOLID` / `BOXED_HALF_SPACE` operands (planar base) are materialized as a block bounded by the other operand (B-rep operands not yet meshed) |
+| Surfaces  | `PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`, `SURFACE_OF_LINEAR_EXTRUSION`, `SURFACE_OF_REVOLUTION`, `B_SPLINE_SURFACE_WITH_KNOTS` incl. the rational complex-instance form, `UNIFORM_SURFACE` / `QUASI_UNIFORM_SURFACE` / `BEZIER_SURFACE` (implied knots synthesized), `RECTANGULAR_TRIMMED_SURFACE` (resolved to its basis surface; when a face carries no boundary loops the u/v window itself is synthesized into the trim), `OFFSET_SURFACE` (+ near-planar fallback via Newell plane fit) |
+| Curves    | `LINE`, `CIRCLE`, `ELLIPSE`, `HYPERBOLA`, `PARABOLA`, `B_SPLINE_CURVE_WITH_KNOTS` (incl. rational complex form), `UNIFORM_CURVE` / `QUASI_UNIFORM_CURVE` / `BEZIER_CURVE` (implied knots synthesized), `POLYLINE`, `TRIMMED_CURVE`, `COMPOSITE_CURVE` (+ `COMPOSITE_CURVE_SEGMENT`), `SURFACE_CURVE`/`SEAM_CURVE` (via 3D curve), `PCURVE` (2D parameter curve evaluated through its surface — also the fallback for a `SURFACE_CURVE` whose 3D curve is `$`); an edge that resolves to none of these falls back to a straight segment between the edge vertices (and is tallied in the report) |
 | Tessellated | `TRIANGULATED_FACE_SET`, `TRIANGULATED_SURFACE_SET`, `TESSELLATED_SOLID`, `TESSELLATED_SHELL`, and the AP242-ed2 `TRIANGULATED_FACE` / `COMPLEX_TRIANGULATED_FACE` (the `geometric_link` slot is auto-detected; `triangle_strips` / `triangle_fans` decoded with GL winding) |
 | Wireframe | `GEOMETRIC_CURVE_SET` / `GEOMETRIC_SET` (datum / reference curves) emitted as glTF LINE primitives; hierarchical output only |
 | Instancing | `MAPPED_ITEM` / `REPRESENTATION_MAP`, NAUO assembly instances             |
@@ -661,9 +680,12 @@ cargo test
       the polygon tessellated there. Recovered all 25 skipped faces on a 79k-
       entity test part. Only runs on already-failed faces, so curved surfaces are
       never flattened.
-- [ ] `PCURVE` support: trimming currently always projects 3D edge curves
-      via Newton; using the file's 2D parameter curves when present would be
-      faster and more robust near surface seams.
+- [x] ~~`PCURVE` support~~: an edge whose 3D curve is `$` or unsupported now
+      evaluates its 2D parameter curve through the basis surface (bounded 2D
+      curves only — an unbounded `LINE` p-curve would need a parameter inverse
+      to trim). ISO parameter conventions are converted (plane-angle units;
+      the cone's ISO `v` runs along the slant, ours along the axis). Trimming
+      of edges that *do* carry 3D curves still projects those via Newton.
 - [ ] Multi-winding periodic loops (|w| > 1) and polar caps on general
       surfaces of revolution are skipped.
 - [ ] **Unsupported entity types** (found by auditing our reader against the
@@ -684,6 +706,8 @@ cargo test
         lie on the basis within the u1/u2/v1/v2 window and are the authoritative
         trim, so the window is redundant and `usense`/`vsense` (which only flip
         the *trimmed* surface's parameterization, never used) are irrelevant.
+        When a face carries **no** boundary loops the window *is* the trim and
+        its boundary loop is synthesized (ISO parameter conventions converted).
         Curved bases (cylinder, sphere, B-spline) are no longer wrongly flattened
         by the plane fallback.
   - [x] ~~**AP242-ed2 tessellated geometry**~~: `TRIANGULATED_FACE` /
@@ -717,15 +741,31 @@ cargo test
         (`union`/`intersection`/`difference`) is evaluated by a **BSP-tree mesh
         boolean** (the Thurston / csg.js algorithm — partition each operand by
         the other's face planes, keep/drop/flip the right fragments, stitch). The
-        on-plane tolerance is relative to the operands' extent (scale-independent,
-        no magic constant). Robust for primitive trees; the known soft spot is
-        exactly-coplanar coincident faces between operands. `right_angular_wedge`,
-        `half_space_solid` and B-rep solid operands are not yet meshed (reported,
-        not silent). See `crates/core/src/csg.rs`.
+        on-plane tolerance is relative to the **smaller** operand's extent
+        (scale-independent, and a thin feature subtracted from a large body is
+        not swallowed by a tolerance sized to the body). Robust for primitive
+        trees; the known soft spot is exactly-coplanar coincident faces between
+        operands. `RIGHT_ANGULAR_WEDGE` is meshed as a primitive;
+        `HALF_SPACE_SOLID` / `BOXED_HALF_SPACE` operands (planar base surface)
+        are materialized at the boolean as a block bounded by the other
+        operand. B-rep solid operands are not yet meshed (reported, not
+        silent). See `crates/core/src/csg.rs`.
+  - [x] ~~`OFFSET_SURFACE`~~: a `Surface::Offset` variant — point = basis +
+        d·n̂, UV inverse via a fixed-point step on the basis inverse, all
+        periodic/cap/step queries delegated to the basis.
+  - [x] ~~`SWEPT_AREA_SOLID` (`EXTRUDED_AREA_SOLID` / `REVOLVED_AREA_SOLID`)
+        and `SWEPT_FACE_SOLID` siblings~~: planar profiles
+        (`CURVE_BOUNDED_SURFACE` or a `FACE_SURFACE`) swept along a direction
+        or around an axis — caps via the planar face pipeline, walls as exact
+        quad strips; revolutions honour the file's plane-angle unit.
   - [ ] Lower priority (rare in exchange, surface as skipped-face/approximated
-        warnings, not silent): `OFFSET_SURFACE`, `CURVE_BOUNDED_SURFACE`,
+        warnings, not silent): `CURVE_BOUNDED_SURFACE` as *face* geometry
+        (it is handled as a swept-solid profile), non-planar swept profiles,
         `SURFACE_CURVE_SWEPT_SURFACE` / `FIXED_REFERENCE_SWEPT_SURFACE`,
-        `SWEPT_AREA_SOLID`, `OFFSET_CURVE_2D/3D`.
+        `OFFSET_CURVE_2D/3D`, `HYPERBOLA`/`PARABOLA` as swept-surface
+        *profiles* (they work as edge curves; an unbounded conic profile has
+        no principled finite parameter window for the swept-surface UV
+        inversion).
 - [x] ~~Seam-straddling "long way around" faces on a closed surface~~: a face
       on a periodic surface (e.g. a spherical ball-joint) whose outer boundary
       does not net-wind but straddles the u seam, with the face interior
@@ -780,7 +820,7 @@ cargo test
 ## Note on the vendored `tess2-rust` fork
 
 [`crates/tess2-rust`](crates/tess2-rust) is a vendored copy of
-[`tess2-rust`](https://crates.io/crates/tess2-rust) 1.1.4 (MIT), wired in via
+[`tess2-rust`](https://crates.io/crates/tess2-rust) 1.1.8 (MIT), wired in via
 `[patch.crates-io]` in the workspace [`Cargo.toml`](Cargo.toml). The crate is
 workspace-`exclude`d (so `cargo fmt/test --all` leave upstream's formatting and
 tests untouched) and carries `#![allow(warnings)]`.

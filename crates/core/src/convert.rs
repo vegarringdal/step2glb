@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::geom::M4;
+use crate::geom::{M4, V3};
 use crate::hierarchy::Assembly;
 use crate::io::{InputHandle, OutputHandle, TempHandle};
 use crate::mesh::MeshSet;
@@ -306,7 +306,8 @@ fn build_hierarchical(
     tmp: &mut dyn TempHandle,
 ) -> glb::GlbBuilder {
     let mut builder = glb::GlbBuilder::default();
-    let mut mesh_of_pd: HashMap<u32, Option<usize>> = HashMap::new();
+    // pd -> (mesh index, bbox centre removed by recenter — goes back on the node)
+    let mut mesh_of_pd: HashMap<u32, Option<(usize, V3)>> = HashMap::new();
     let mut mesh_of_hash: HashMap<[u8; 16], usize> = HashMap::new();
     let mut processed = 0u32;
 
@@ -315,7 +316,7 @@ fn build_hierarchical(
                         builder: &mut glb::GlbBuilder,
                         tmp: &mut dyn TempHandle,
                         stats: &mut TessStats|
-     -> Option<usize> {
+     -> Option<(usize, V3)> {
         if let Some(&cached) = mesh_of_pd.get(&pd) {
             return cached;
         }
@@ -364,15 +365,20 @@ fn build_hierarchical(
         let mi = if tm.is_empty() {
             None
         } else {
+            // recenter before hashing: keeps f32 precision near the origin
+            // (the centre rides on the node) and lets translated duplicates
+            // dedup into one instanced mesh
+            let center = tm.recenter();
             let h = tm.content_hash();
-            Some(match mesh_of_hash.get(&h) {
+            let i = match mesh_of_hash.get(&h) {
                 Some(&i) => i,
                 None => {
                     let i = builder.add_mesh(tm, name, tmp);
                     mesh_of_hash.insert(h, i);
                     i
                 }
-            })
+            };
+            Some((i, center))
         };
         mesh_of_pd.insert(pd, mi);
         mi
@@ -412,8 +418,10 @@ fn build_hierarchical(
         }
         prepare_mesh(&mut tm, opts);
         if !tm.is_empty() {
+            let center = tm.recenter();
             let mi = builder.add_mesh(tm, "geometry".into(), tmp);
-            top.push(builder.add_node("root".into(), None, Some(mi)));
+            let m = Some(M4::translate(center)).filter(|m| !m.is_identity(0.0));
+            top.push(builder.add_node("root".into(), m, Some(mi)));
         }
     }
 
@@ -445,7 +453,7 @@ fn expand(
         &mut glb::GlbBuilder,
         &mut dyn TempHandle,
         &mut TessStats,
-    ) -> Option<usize>,
+    ) -> Option<(usize, V3)>,
     tmp: &mut dyn TempHandle,
     stats: &mut TessStats,
     depth: usize,
@@ -455,8 +463,21 @@ fn expand(
         return None;
     }
     *budget -= 1;
-    let mesh = build_pd(pd, builder, tmp, stats);
-    let node = builder.add_node(name.to_string(), transform, mesh);
+    // Recentring moved each mesh's bbox centre off the vertices and onto the
+    // node: compose it to the right of the placement (local -> recentred
+    // local -> world).
+    let (mesh, node_m) = match build_pd(pd, builder, tmp, stats) {
+        Some((mi, center)) => {
+            let t = M4::translate(center);
+            let m = match transform {
+                Some(m) => Some(m.mul(t)),
+                None => Some(t).filter(|m| !m.is_identity(0.0)),
+            };
+            (Some(mi), m)
+        }
+        None => (None, transform),
+    };
+    let node = builder.add_node(name.to_string(), node_m, mesh);
     let mut children: Vec<usize> = Vec::new();
     if let Some(kids) = asm.children.get(&pd) {
         for k in kids {
