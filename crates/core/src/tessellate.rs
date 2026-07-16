@@ -1246,6 +1246,8 @@ struct LoopUv {
     uv: Vec<[f64; 2]>,
     /// net winding around the u period (0 for ordinary loops)
     w: i32,
+    /// net winding around the v period (tube end-circles on a torus wind here)
+    wv: i32,
     /// interior of the face is on the +v side of this (winding) loop
     interior_above: bool,
 }
@@ -1390,6 +1392,21 @@ fn face_to_mesh(
             }
             _ => 0,
         };
+        // net winding around v (same construction, the other axis)
+        let wv = match per_v {
+            Some(per) if uv.len() >= 3 => {
+                let mut vc = uv[0][1];
+                let last = uv[uv.len() - 1][1];
+                while vc - last > per / 2.0 {
+                    vc -= per;
+                }
+                while last - vc > per / 2.0 {
+                    vc += per;
+                }
+                ((vc - uv[0][1]) / per).round() as i32
+            }
+            _ => 0,
+        };
         // With the face normal = surface normal * same_sense, boundary loops
         // run counter-clockwise around the interior in UV iff same_sense.
         // For a loop winding in +u, "interior on the left" means +v.
@@ -1414,6 +1431,7 @@ fn face_to_mesh(
         loops_uv.push(LoopUv {
             uv,
             w,
+            wv,
             interior_above,
         });
     }
@@ -1424,7 +1442,7 @@ fn face_to_mesh(
     // the whole domain instead. (Tested in UV, not 3D: a one-loop cylinder
     // band legitimately cancels in 3D but is a real rectangle in UV.)
     let uv_slit = |l: &LoopUv| -> bool {
-        if l.w != 0 {
+        if l.w != 0 || l.wv != 0 {
             return false;
         }
         let mut area = 0.0;
@@ -1437,6 +1455,27 @@ fn face_to_mesh(
         }
         area.abs() * 0.5 < 1e-9 * per * per
     };
+    // Loops that wind the *v* period with no u-wind — the tube end-circles of
+    // a torus elbow (cable/pipe bends): the face is a band in u between
+    // consecutive v-winding circles, spanning the full v period. Without this
+    // the circles unwrap to zero-area UV polylines, read as seam slits, and
+    // the whole closed surface (a full donut) is emitted instead of the elbow.
+    if loops_uv.iter().any(|l| l.wv != 0) && loops_uv.iter().all(|l| l.w == 0) {
+        let cp = mesh.checkpoint();
+        if tessellate_periodic_band_v(surf, &loops_uv, tp, same_sense, mesh) {
+            return Ok(());
+        }
+        mesh.rollback(cp);
+        // a closed-in-v B-spline pipe whose end circles sit at the knot
+        // extremes: the full knot domain *is* the face (the domain is bounded,
+        // unlike a torus, so this cannot over-fill a whole donut)
+        if matches!(surf, Surface::BSpline(_)) && tessellate_unbounded(surf, tp, same_sense, mesh) {
+            return Ok(());
+        }
+        mesh.rollback(cp);
+        return Err("v-winding band (tube segment) tessellation failed");
+    }
+
     if loops_uv.iter().all(uv_slit) {
         return ok_or(
             tessellate_unbounded(surf, tp, same_sense, mesh),
@@ -2276,6 +2315,160 @@ fn tessellate_periodic_winding(
     let mut all = vec![poly];
     all.extend(loops_uv.iter().filter(|l| l.w == 0).map(|l| l.uv.clone()));
     emit_uv_region(surf, &all, tp, same_sense, mesh)
+}
+
+/// The v-axis mirror of [`tessellate_periodic_band`]: loops that wind the
+/// **v** period (tube end-circles on a torus / closed-profile revolution —
+/// cable and pipe elbows) are cut at a common seam v = c, normalized to run
+/// v = c .. c+period, sorted by u, and consecutive curves pair into closed
+/// band polygons spanning the full v period. Non-winding loops become holes
+/// in their band. No cap handling: none of our v-periodic surfaces has a
+/// u cap, so an odd curve count fails (and the face is reported).
+fn tessellate_periodic_band_v(
+    surf: &Surface,
+    loops_uv: &[LoopUv],
+    tp: &TessParams,
+    same_sense: bool,
+    mesh: &mut TriMesh,
+) -> bool {
+    let per = match surf.v_period() {
+        Some(p) => p,
+        None => return false,
+    };
+
+    struct BandCurve {
+        pts: Vec<[f64; 2]>,
+        /// interior of the face is on this curve's +u side (from the loop's
+        /// winding sign + same_sense — loops run CCW around the interior in
+        /// UV iff same_sense; left of +v travel is -u)
+        interior_plus_u: bool,
+    }
+    let mut curves: Vec<BandCurve> = Vec::new();
+    let mut holes: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut seam: Option<f64> = None;
+
+    for l in loops_uv {
+        if l.wv == 0 {
+            holes.push(l.uv.clone());
+            continue;
+        }
+        if l.wv.abs() != 1 || l.uv.len() < 3 {
+            return false; // multi-winding loops: out of scope
+        }
+        let mut ext = l.uv.clone();
+        ext.push([l.uv[0][0], l.uv[0][1] + l.wv as f64 * per]);
+
+        let c = *seam.get_or_insert(ext[0][1]);
+        // find a crossing of v ≡ c (mod period) along the extended polyline
+        let mut cut: Option<(usize, [f64; 2])> = None;
+        'outer: for i in 0..ext.len() - 1 {
+            let (v0, v1) = (ext[i][1], ext[i + 1][1]);
+            let k0 = ((v0.min(v1) - c) / per).floor() as i64;
+            for k in k0..=k0 + 2 {
+                let cv = c + k as f64 * per;
+                if (v0 - cv).abs() < 1e-12 {
+                    cut = Some((i, ext[i]));
+                    break 'outer;
+                }
+                if (v0 - cv) * (v1 - cv) <= 0.0 && (v1 - v0).abs() > 1e-12 {
+                    let t = (cv - v0) / (v1 - v0);
+                    if (0.0..=1.0).contains(&t) {
+                        let u = ext[i][0] + t * (ext[i + 1][0] - ext[i][0]);
+                        cut = Some((i, [u, cv]));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let (ci, cp) = match cut {
+            Some(c) => c,
+            None => return false,
+        };
+        let n = l.uv.len();
+        let mut open: Vec<[f64; 2]> = Vec::with_capacity(n + 2);
+        open.push(cp);
+        for j in 1..=n {
+            let idx = (ci + j) % n;
+            let wraps = ((ci + j) / n) as f64;
+            let p = l.uv[idx];
+            open.push([p[0], p[1] + wraps * l.wv as f64 * per]);
+        }
+        open.push([cp[0], cp[1] + l.wv as f64 * per]);
+        open.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-12 && (a[1] - b[1]).abs() < 1e-12);
+
+        // normalize to +v and start exactly at v = c
+        if l.wv < 0 {
+            open.reverse();
+        }
+        let shift = ((open[0][1] - c) / per).round() * per;
+        if shift != 0.0 {
+            for p in &mut open {
+                p[1] -= shift;
+            }
+        }
+        curves.push(BandCurve {
+            pts: open,
+            interior_plus_u: (l.wv < 0) == same_sense,
+        });
+    }
+
+    // bands need pairs of curves; no u caps exist to absorb an odd count
+    if curves.is_empty() || curves.len() % 2 == 1 {
+        return false;
+    }
+    let mean_u = |c: &BandCurve| c.pts.iter().map(|p| p[0]).sum::<f64>() / c.pts.len() as f64;
+    curves.sort_by(|a, b| {
+        mean_u(a)
+            .partial_cmp(&mean_u(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Orientation picks the side: the lowest-u curve must open toward +u to
+    // be a band's left edge. If it opens toward -u the face wraps the u seam
+    // (the elbow runs the long way around) — rotate that curve one u period
+    // up and pair from the next one. Needs u to actually be periodic.
+    if !curves[0].interior_plus_u {
+        match surf.u_period() {
+            Some(uper) => {
+                let mut c = curves.remove(0);
+                for p in &mut c.pts {
+                    p[0] += uper;
+                }
+                curves.push(c);
+            }
+            None => return false,
+        }
+    }
+
+    let mut any = false;
+    let mut i = 0;
+    while i + 1 < curves.len() {
+        let left = &curves[i];
+        let right = &curves[i + 1];
+        let (ul, ur) = (mean_u(left), mean_u(right));
+        let mut poly: Vec<[f64; 2]> = Vec::with_capacity(left.pts.len() + right.pts.len());
+        poly.extend_from_slice(&left.pts);
+        poly.extend(right.pts.iter().rev());
+        let mut contours: Vec<Vec<[f64; 2]>> = vec![poly];
+        for h in &holes {
+            let hu = h.iter().map(|p| p[0]).sum::<f64>() / h.len().max(1) as f64;
+            if hu >= ul.min(ur) && hu <= ul.max(ur) {
+                let hv = h.iter().map(|p| p[1]).sum::<f64>() / h.len().max(1) as f64;
+                let c = left.pts[0][1];
+                let shift = ((hv - (c + per / 2.0)) / per).round() * per;
+                let mut hh = h.clone();
+                if shift != 0.0 {
+                    for p in &mut hh {
+                        p[1] -= shift;
+                    }
+                }
+                contours.push(hh);
+            }
+        }
+        any |= emit_uv_region(surf, &contours, tp, same_sense, mesh);
+        i += 2;
+    }
+    any
 }
 
 /// Faces that wrap fully around a periodic surface. Each winding loop is cut

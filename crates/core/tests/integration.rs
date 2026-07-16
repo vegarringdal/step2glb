@@ -2105,3 +2105,36 @@ fn surface_style_rendering_resolves_color_and_transparency() {
     assert_eq!(&c[..3], &[0.0, 0.0, 1.0]);
     assert!((c[3] - 0.75).abs() < 1e-6, "alpha {}", c[3]);
 }
+
+#[test]
+fn torus_elbow_meshes_the_segment_not_the_donut() {
+    // a quarter elbow on a torus (major 50, tube 5) bounded by its two tube
+    // end-circles (loops that wind the v period, not u). Exact patch area:
+    // r·Δu·2πR = 5·(π/2)·(2π·50) = 250π². A full donut would be 4x that and
+    // span ±55 in both x and y.
+    let sf = load("torus_elbow.step");
+    let (set, stats) = tessellate_all(&sf, &["SHELL_BASED_SURFACE_MODEL"]);
+    assert_eq!(stats.faces_ok, 1, "failed: {:?}", stats.failed_surfaces);
+    let m = &set.parts[0].1;
+    let want = 250.0 * std::f64::consts::PI * std::f64::consts::PI;
+    let got = total_area(m);
+    assert!((got - want).abs() / want < 0.02, "area {got} vs {want}");
+    let (mn, mx) = m.bounds();
+    assert!(
+        mn[0] > -6.0 && mn[1] > -6.0,
+        "spills past the elbow: {mn:?} {mx:?}"
+    );
+    assert!((mx[0] - 55.0).abs() < 0.5 && (mx[1] - 55.0).abs() < 0.5);
+}
+
+#[test]
+fn torus_elbow_complement_takes_the_long_way_around() {
+    // same two end-circles, orientations flipped: the face interior is the
+    // *other* three-quarter turn. Area r·(3π/2)·2πR = 750π².
+    let sf = load("torus_elbow_complement.step");
+    let (set, stats) = tessellate_all(&sf, &["SHELL_BASED_SURFACE_MODEL"]);
+    assert_eq!(stats.faces_ok, 1, "failed: {:?}", stats.failed_surfaces);
+    let want = 750.0 * std::f64::consts::PI * std::f64::consts::PI;
+    let got = total_area(&set.parts[0].1);
+    assert!((got - want).abs() / want < 0.02, "area {got} vs {want}");
+}
